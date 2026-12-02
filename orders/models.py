@@ -1,5 +1,6 @@
 from django.conf import settings
 from django.db import models
+from core.base import ActiveModel, MoneyField
 from user.models import TimeStampedModel
 
 
@@ -38,3 +39,53 @@ class Order(TimeStampedModel):
 
     def __str__(self):
         return f'Order #{self.number} ({self.status})'
+
+
+class ManufacturingOrder(ActiveModel):
+    """Manufacturing/ERP order, normalized for PostgreSQL."""
+    order_number = models.CharField(max_length=80, unique=True, db_index=True)
+    status = models.CharField(max_length=40, default='BOOKED', db_index=True)
+    order_date = models.CharField(max_length=20, blank=True, default='', db_index=True)
+    customer_name = models.CharField(max_length=180, blank=True, default='', db_index=True)
+    customer_phone = models.CharField(max_length=30, blank=True, default='')
+    customer_email = models.EmailField(blank=True, default='')
+    design_number = models.CharField(max_length=80, blank=True, default='')
+    title = models.CharField(max_length=200, blank=True, default='')
+    purity = models.CharField(max_length=20, blank=True, default='18K')
+    subtotal = MoneyField()
+    discount = MoneyField()
+    total_amount = MoneyField()
+    paid_amount = MoneyField()
+    balance_due = MoneyField()
+    old_gold_adjustment = MoneyField()
+    cost_amount = MoneyField()
+    items = models.JSONField(default=list, blank=True)
+    payments = models.JSONField(default=list, blank=True)
+    workflow = models.JSONField(default=dict, blank=True)
+    metadata = models.JSONField(default=dict, blank=True)
+
+    class Meta:
+        ordering = ['-created_at']
+
+    def __str__(self):
+        return f'Manufacturing Order #{self.order_number} ({self.status})'
+
+
+class JobCard(ActiveModel):
+    """Factory job card linked to a ManufacturingOrder."""
+    job_card_number = models.CharField(max_length=80, unique=True, db_index=True)
+    order = models.ForeignKey(
+        ManufacturingOrder, null=True, blank=True, on_delete=models.SET_NULL, related_name='job_cards'
+    )
+    order_number = models.CharField(max_length=80, blank=True, default='', db_index=True)
+    status = models.CharField(max_length=40, default='BOOKED', db_index=True)
+    current_stage_index = models.PositiveIntegerField(default=0)
+    stages = models.JSONField(default=list, blank=True)
+    issued_at = models.CharField(max_length=40, blank=True, default='')
+    metadata = models.JSONField(default=dict, blank=True)
+
+    class Meta:
+        ordering = ['-created_at']
+
+    def __str__(self):
+        return f'JobCard #{self.job_card_number} ({self.status})'

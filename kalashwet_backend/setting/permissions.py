@@ -1,23 +1,4 @@
-from django.conf import settings
-from django.utils.crypto import constant_time_compare
 from rest_framework.permissions import BasePermission
-
-
-class IsAuthenticatedOrLogsToken(BasePermission):
-    """Normal authenticated access, plus read-only access for monitoring
-    tools (Grafana) that send the static X-Logs-Token header. Used on the
-    logs API and on the list endpoints the Grafana dashboards read
-    (orders, customers, designs, products, variants). Token access can
-    never write - only GET/HEAD/OPTIONS pass."""
-
-    def has_permission(self, request, view):
-        token = settings.LOGS_API_TOKEN
-        supplied = request.headers.get('X-Logs-Token', '')
-        if token and supplied and constant_time_compare(supplied, token):
-            return request.method in ('GET', 'HEAD', 'OPTIONS')
-        return bool(request.user and request.user.is_authenticated)
-
-
 
 ACTION_FIELD = {
     'GET': 'view', 'HEAD': 'view', 'OPTIONS': 'view',

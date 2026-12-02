@@ -10,7 +10,6 @@ from rest_framework_simplejwt.views import TokenObtainPairView, TokenRefreshView
 from kalashwet_backend.setting.filters import filterable_fields, searchable_fields
 from kalashwet_backend.setting.mixins import StatusMessageUpdateMixin
 from kalashwet_backend.setting.permissions import HasModulePermission
-from .choice import PermissionModule
 from .models import Address, OtpCode, User
 from .serializer import *
 
@@ -51,23 +50,6 @@ class MeView(generics.RetrieveUpdateAPIView):
 
     def get_object(self):
         return self.request.user
-
-#
-# class PermissionModuleListView(APIView):
-#     """GET /v1/permission-modules/ - the modules and the tables inside each,
-#     so the role-editor screen can draw its checkbox grid from the live app
-#     registry instead of a hardcoded list that silently goes stale whenever a
-#     model is added."""
-#     permission_classes = [HasModulePermission]
-#     permission_submodule = ''
-#
-#     def get(self, request):
-#         return Response({
-#             'modules': [
-#                 {'module': module, 'tables': module_tables(module), 'actions': list(ACTIONS)}
-#                 for module in PermissionModule.values
-#             ],
-#         })
 
 
 class RoleListCreateView(generics.ListCreateAPIView):

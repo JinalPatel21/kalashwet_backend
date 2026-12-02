@@ -37,40 +37,53 @@ SECRET_KEY = base64.b64decode(os.environ['SECRET_KEY']).decode()
 # SECURITY WARNING: don't run with debug turned on in production!
 DEBUG = get_bool('DEBUG', False)
 ALLOWED_HOSTS = [h.strip() for h in os.environ.get('ALLOWED_HOSTS', '').split(',') if h.strip()]
+LIVE_RATE_FEED_URL = os.environ.get(
+    'LIVE_RATE_FEED_URL',
+    'https://bcast.moonstarinc.net:7768/VOTSBroadcastStreaming/Services/xml/GetLiveRateByTemplateID/moonstar',
+).strip()
+LIVE_RATE_PER_GRAM_DIVISOR = float(os.environ.get('LIVE_RATE_PER_GRAM_DIVISOR', '10'))
 if DEBUG:
     for host in ['testserver', 'localhost', '127.0.0.1']:
         if host not in ALLOWED_HOSTS:
             ALLOWED_HOSTS.append(host)
 CSRF_TRUSTED_ORIGINS = [o.strip() for o in os.environ.get('CSRF_TRUSTED_ORIGINS', '').split(',') if o.strip()]
 
-# Toggles DRF's BrowsableAPIRenderer.
+# Toggles DRF's BrowsableAPIRenderer and Django Admin gate.
 IS_BROWSABLE = get_bool('IS_BROWSABLE', False)
+ADMIN_ENABLED = get_bool('ADMIN_ENABLED', DEBUG)
+ADMIN_URL = os.environ.get('ADMIN_URL', 'admin/')
 
 
 # Application definition
 
 INSTALLED_APPS = [
-    'kalashwet_backend.apps.MongoAdminConfig',
-    'kalashwet_backend.apps.MongoAuthConfig',
-    'kalashwet_backend.apps.MongoContentTypesConfig',
+    'django.contrib.admin',
+    'django.contrib.auth',
+    'django.contrib.contenttypes',
     'django.contrib.sessions',
     'django.contrib.messages',
     'django.contrib.staticfiles',
-    'django_mongodb_backend',
     'rest_framework',
     'django_filters',
-    'kalashwet_backend.apps.MongoBeatConfig',
+    'django_celery_beat',
 
-    # project apps
+    # Core & shared storefront / ERP domain apps
+    'core.apps.CoreConfig',
     'user',
     'pricing',
     'catalog',
     'orders',
     'payments',
+    'designs.apps.DesignsConfig',
+    'inventory.apps.InventoryConfig',
+    'karigar.apps.KarigarConfig',
+    'billing.apps.BillingConfig',
+    'accounting.apps.AccountingConfig',
+    'operations.apps.OperationsConfig',
+    'reports.apps.ReportsConfig',
 
-    "debug_toolbar",
+    'debug_toolbar',
     'corsheaders',
-    "django_mongodb_extensions",
 ]
 
 
@@ -83,7 +96,6 @@ CORS_ALLOW_ALL_ORIGINS = DEBUG and not CORS_ALLOWED_ORIGINS
 CORS_ALLOW_CREDENTIALS = True
 
 
-# panel, which captures the MongoDB commands this backend actually runs.
 DEBUG_TOOLBAR_PANELS = [
     "debug_toolbar.panels.history.HistoryPanel",
     "debug_toolbar.panels.versions.VersionsPanel",
@@ -91,7 +103,7 @@ DEBUG_TOOLBAR_PANELS = [
     "debug_toolbar.panels.settings.SettingsPanel",
     "debug_toolbar.panels.headers.HeadersPanel",
     "debug_toolbar.panels.request.RequestPanel",
-    "django_mongodb_extensions.mql_panel.panel.MQLPanel",
+    "debug_toolbar.panels.sql.SQLPanel",
     "debug_toolbar.panels.staticfiles.StaticFilesPanel",
     "debug_toolbar.panels.templates.TemplatesPanel",
     "debug_toolbar.panels.alerts.AlertsPanel",
@@ -133,8 +145,7 @@ REST_FRAMEWORK = {
 MIDDLEWARE = [
     'corsheaders.middleware.CorsMiddleware',
     'kalashwet_backend.middleware.HealthCheckMiddleware',
-    # Enable once an app provides a RequestLog model (see setting/request_logger.py):
-    # 'kalashwet_backend.setting.request_logger.RequestLogMiddleware',
+    'kalashwet_backend.middleware.AdminGateMiddleware',
     'django.middleware.security.SecurityMiddleware',
     'django.contrib.sessions.middleware.SessionMiddleware',
     'django.middleware.common.CommonMiddleware',
@@ -167,23 +178,16 @@ WSGI_APPLICATION = 'kalashwet_backend.wsgi.application'
 # Database
 # https://docs.djangoproject.com/en/6.0/ref/settings/#databases
 
-db_options = {}
-if os.environ.get('MONGO_USER'):
-    db_options['authSource'] = os.environ.get('MONGO_AUTH_SOURCE', os.environ['MONGO_DB_NAME'])
-
 DATABASES = {
     'default': {
-        'ENGINE': 'django_mongodb_backend',
-        'HOST': os.environ['MONGO_HOST'],
-        'PORT': int(os.environ['MONGO_PORT']),
-        'NAME': os.environ['MONGO_DB_NAME'],
-        'USER': os.environ.get('MONGO_USER', ''),
-        'PASSWORD': os.environ.get('MONGO_PASSWORD', ''),
-        'OPTIONS': db_options,
+        'ENGINE': 'django.db.backends.postgresql',
+        'NAME': os.environ.get('DB_NAME', 'kalashwet'),
+        'USER': os.environ.get('DB_USER', 'postgres'),
+        'PASSWORD': os.environ.get('DB_PASSWORD', ''),
+        'HOST': os.environ.get('DB_HOST', 'localhost'),
+        'PORT': os.environ.get('DB_PORT', '5432'),
     }
 }
-
-DATABASE_ROUTERS = ['django_mongodb_backend.routers.MongoRouter']
 
 
 # Password validation
@@ -220,14 +224,7 @@ USE_TZ = True
 # Default primary key field type
 # https://docs.djangoproject.com/en/6.0/ref/settings/#default-auto-field
 
-DEFAULT_AUTO_FIELD = 'django_mongodb_backend.fields.ObjectIdAutoField'
-
-MIGRATION_MODULES = {
-    'admin': 'mongo_migrations.admin',
-    'auth': 'mongo_migrations.auth',
-    'contenttypes': 'mongo_migrations.contenttypes',
-    'django_celery_beat': 'mongo_migrations.django_celery_beat',
-}
+DEFAULT_AUTO_FIELD = 'django.db.models.BigAutoField'
 
 SIMPLE_JWT = {
     'ACCESS_TOKEN_LIFETIME': timedelta(days=7),

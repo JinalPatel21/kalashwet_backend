@@ -294,6 +294,7 @@ class Variant(TimeStampedModel):
 
     product = models.ForeignKey(Product, on_delete=models.CASCADE, related_name='variants')
     sku = models.CharField(max_length=100, unique=True)
+    barcode = models.CharField(max_length=120, blank=True, default='')
     metal = models.CharField(max_length=30, choices=Metal.choices, default=Metal.GOLD)
     purity = models.CharField(max_length=10, choices=Purity.choices, default=Purity.P22K)
     size = models.CharField(max_length=20, blank=True, null=True)
@@ -308,6 +309,42 @@ class Variant(TimeStampedModel):
 
     def __str__(self):
         return f'{self.sku} ({self.purity} {self.metal})'
+
+
+class InventoryStock(TimeStampedModel):
+    """Store on-hand and counted quantities for each sellable product variant."""
+    variant = models.OneToOneField(Variant, on_delete=models.CASCADE, related_name='inventory_stock')
+    quantity = models.PositiveIntegerField(default=0)
+    counted_quantity = models.PositiveIntegerField(null=True, blank=True)
+    location = models.CharField(max_length=120, default='Main Store')
+
+    class Meta:
+        ordering = ['variant__sku']
+
+    def __str__(self):
+        return f'{self.variant.sku}: {self.quantity} in stock'
+
+
+class InventoryMovement(models.Model):
+    class Kind(models.TextChoices):
+        RECEIVED = 'received', 'Received by scan'
+        COUNTED = 'counted', 'Counted by scan'
+        RECONCILED = 'reconciled', 'Stocktake reconciled'
+        ADJUSTED = 'adjusted', 'Manual adjustment'
+
+    stock = models.ForeignKey(InventoryStock, on_delete=models.CASCADE, related_name='movements')
+    kind = models.CharField(max_length=20, choices=Kind.choices)
+    quantity_delta = models.IntegerField(default=0)
+    scan_code = models.CharField(max_length=120, blank=True, default='')
+    note = models.CharField(max_length=255, blank=True, default='')
+    performed_by = models.CharField(max_length=255, blank=True, default='')
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        ordering = ['-created_at']
+
+    def __str__(self):
+        return f'{self.stock.variant.sku} {self.kind} ({self.quantity_delta:+d})'
 
 
 class Stone(TimeStampedModel):

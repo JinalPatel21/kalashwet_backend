@@ -8,15 +8,13 @@ from rest_framework.permissions import IsAdminUser
 from rest_framework.response import Response
 from rest_framework.routers import DefaultRouter
 from rest_framework.views import APIView
-from django.db.models import Sum
+from django.db.models import Q, Sum
 from django.utils import timezone
-
-from kalashwet_backend.setting.serializer import MongoModelSerializer
 from .models import (
     BrandDifference, Category, Collection, DiamondCut, FeaturedProduct,
     FounderProfile, GiftGuide, HomeBanner, InstagramPost, InstagramProfile,
     JewelleryVideo, LatestInsight, NavigationFeature, Product, ProductMedia,
-    Stone, StoreFAQ, Variant,
+    InventoryMovement, InventoryStock, Stone, StoreFAQ, Variant,
 )
 from orders.models import Order
 from orders.serializer import OrderSerializer
@@ -37,7 +35,7 @@ def register_model(router, route, model, label=None):
         'fields': '__all__',
         'read_only_fields': ('id', 'created_at', 'updated_at'),
     })
-    serializer = type(f'{model.__name__}AdminSerializer', (MongoModelSerializer,), {'Meta': meta})
+    serializer = type(f'{model.__name__}AdminSerializer', (serializers.ModelSerializer,), {'Meta': meta})
     viewset = type(
         f'{model.__name__}AdminViewSet',
         (AdminModelViewSet,),
@@ -51,7 +49,31 @@ register_model(router, 'categories', Category)
 register_model(router, 'collections', Collection)
 register_model(router, 'products', Product)
 register_model(router, 'product-images', ProductMedia)
-register_model(router, 'variants', Variant)
+
+
+class VariantAdminSerializer(serializers.ModelSerializer):
+    class Meta:
+        model = Variant
+        fields = '__all__'
+        read_only_fields = ('id', 'created_at', 'updated_at')
+
+    def validate_barcode(self, value):
+        value = value.strip()
+        if value:
+            matches = Variant.objects.filter(barcode__iexact=value)
+            if self.instance:
+                matches = matches.exclude(pk=self.instance.pk)
+            if matches.exists():
+                raise serializers.ValidationError('This barcode is already assigned to another variant.')
+        return value
+
+
+class VariantAdminViewSet(AdminModelViewSet):
+    queryset = Variant.objects.all()
+    serializer_class = VariantAdminSerializer
+
+
+router.register('variants', VariantAdminViewSet, basename='variants')
 register_model(router, 'stones', Stone)
 register_model(router, 'banners', HomeBanner)
 register_model(router, 'diamond-cuts', DiamondCut)
@@ -67,7 +89,7 @@ register_model(router, 'faqs', StoreFAQ)
 register_model(router, 'navigation-feature', NavigationFeature)
 
 
-class CouponAdminSerializer(MongoModelSerializer):
+class CouponAdminSerializer(serializers.ModelSerializer):
     class Meta:
         model = Coupon
         fields = ['id', 'code', 'discount_type', 'value', 'minimum_order', 'maximum_discount', 'is_active', 'created_at', 'updated_at']
@@ -126,6 +148,160 @@ class AdminMetalRatesView(APIView):
         serializer.is_valid(raise_exception=True)
         serializer.save()
         return Response(serializer.data, status=status.HTTP_200_OK if instance else status.HTTP_201_CREATED)
+
+
+def inventory_stock_data(stock):
+    variant = stock.variant
+    product = variant.product
+    return {
+        'id': str(stock.pk),
+        'variant_id': str(variant.pk),
+        'product_id': str(product.pk),
+        'product_name': product.name,
+        'product_image': (product.images or [''])[0] if isinstance(product.images, list) else '',
+        'sku': variant.sku,
+        'barcode': variant.barcode or '',
+        'metal': variant.metal,
+        'purity': variant.purity,
+        'size': variant.size or '',
+        'quantity': stock.quantity,
+        'counted_quantity': stock.counted_quantity,
+        'location': stock.location,
+        'updated_at': stock.updated_at,
+    }
+
+
+class AdminInventoryView(APIView):
+    permission_classes = [IsAdminUser]
+
+    def get(self, request):
+        stocks = list(InventoryStock.objects.select_related('variant', 'variant__product').all())
+        existing = {str(stock.variant_id) for stock in stocks}
+        for variant in Variant.objects.select_related('product').all():
+            if str(variant.pk) not in existing:
+                stock, _ = InventoryStock.objects.get_or_create(variant=variant)
+                stocks.append(stock)
+        movements = InventoryMovement.objects.select_related('stock', 'stock__variant').all()[:20]
+        return Response({
+            'results': [inventory_stock_data(stock) for stock in stocks],
+            'summary': {
+                'variants': len(stocks),
+                'units': sum(stock.quantity for stock in stocks),
+                'low_stock': sum(1 for stock in stocks if 0 < stock.quantity <= 3),
+                'out_of_stock': sum(1 for stock in stocks if stock.quantity == 0),
+                'counted': sum(1 for stock in stocks if stock.counted_quantity is not None),
+            },
+            'movements': [{
+                'id': str(movement.pk),
+                'sku': movement.stock.variant.sku,
+                'product_name': movement.stock.variant.product.name,
+                'kind': movement.kind,
+                'quantity_delta': movement.quantity_delta,
+                'scan_code': movement.scan_code,
+                'note': movement.note,
+                'performed_by': movement.performed_by,
+                'created_at': movement.created_at,
+            } for movement in movements],
+        })
+
+
+class AdminInventoryScanView(APIView):
+    permission_classes = [IsAdminUser]
+
+    def post(self, request):
+        code = str(request.data.get('code', '')).strip()
+        mode = str(request.data.get('mode', 'receive')).strip().lower()
+        if not code:
+            return Response({'code': ['Scan or enter a SKU/barcode.']}, status=status.HTTP_400_BAD_REQUEST)
+        if mode not in {'receive', 'count'}:
+            return Response({'mode': ['Choose receive or count mode.']}, status=status.HTTP_400_BAD_REQUEST)
+        variant = Variant.objects.filter(Q(barcode__iexact=code) | Q(sku__iexact=code)).first()
+        if not variant:
+            return Response({'code': ['No product variant matches that barcode or SKU.']}, status=status.HTTP_404_NOT_FOUND)
+        stock, _ = InventoryStock.objects.get_or_create(variant=variant)
+        if mode == 'receive':
+            stock.quantity += 1
+            variant.in_stock = stock.quantity > 0
+            variant.save(update_fields=['in_stock', 'updated_at'])
+            kind = InventoryMovement.Kind.RECEIVED
+            note = 'One unit received by scan.'
+        else:
+            stock.counted_quantity = (stock.counted_quantity or 0) + 1
+            kind = InventoryMovement.Kind.COUNTED
+            note = 'One unit added to physical count.'
+        stock.save()
+        InventoryMovement.objects.create(
+            stock=stock,
+            kind=kind,
+            quantity_delta=1,
+            scan_code=code,
+            note=note,
+            performed_by=request.user.name or request.user.email or 'Store admin',
+        )
+        return Response({'item': inventory_stock_data(stock), 'mode': mode}, status=status.HTTP_200_OK)
+
+
+class AdminInventoryAdjustmentView(APIView):
+    permission_classes = [IsAdminUser]
+
+    def post(self, request):
+        variant_id = str(request.data.get('variant_id', '')).strip()
+        try:
+            delta = int(request.data.get('quantity_delta'))
+        except (TypeError, ValueError):
+            return Response({'quantity_delta': ['Enter a whole number adjustment.']}, status=status.HTTP_400_BAD_REQUEST)
+        variant = Variant.objects.filter(pk=variant_id).first()
+        if not variant:
+            return Response({'variant_id': ['Choose a valid product variant.']}, status=status.HTTP_400_BAD_REQUEST)
+        stock, _ = InventoryStock.objects.get_or_create(variant=variant)
+        next_quantity = stock.quantity + delta
+        if delta == 0 or next_quantity < 0:
+            return Response({'quantity_delta': ['Adjustment must be non-zero and cannot make stock negative.']}, status=status.HTTP_400_BAD_REQUEST)
+        stock.quantity = next_quantity
+        stock.save()
+        variant.in_stock = next_quantity > 0
+        variant.save(update_fields=['in_stock', 'updated_at'])
+        InventoryMovement.objects.create(
+            stock=stock,
+            kind=InventoryMovement.Kind.ADJUSTED,
+            quantity_delta=delta,
+            note=str(request.data.get('note', '')).strip()[:255],
+            performed_by=request.user.name or request.user.email or 'Store admin',
+        )
+        return Response({'item': inventory_stock_data(stock)})
+
+
+class AdminInventoryReconcileView(APIView):
+    permission_classes = [IsAdminUser]
+
+    def post(self, request, stock_id):
+        stock = InventoryStock.objects.filter(pk=stock_id).select_related('variant', 'variant__product').first()
+        if not stock:
+            return Response({'detail': 'Inventory item not found.'}, status=status.HTTP_404_NOT_FOUND)
+        if stock.counted_quantity is None:
+            return Response({'detail': 'Scan this item in physical count mode before reconciling.'}, status=status.HTTP_400_BAD_REQUEST)
+        delta = stock.counted_quantity - stock.quantity
+        stock.quantity = stock.counted_quantity
+        stock.counted_quantity = None
+        stock.save()
+        stock.variant.in_stock = stock.quantity > 0
+        stock.variant.save(update_fields=['in_stock', 'updated_at'])
+        InventoryMovement.objects.create(
+            stock=stock,
+            kind=InventoryMovement.Kind.RECONCILED,
+            quantity_delta=delta,
+            note='On-hand stock reconciled to physical count.',
+            performed_by=request.user.name or request.user.email or 'Store admin',
+        )
+        return Response({'item': inventory_stock_data(stock)})
+
+
+class AdminInventoryResetCountsView(APIView):
+    permission_classes = [IsAdminUser]
+
+    def post(self, request):
+        updated = InventoryStock.objects.exclude(counted_quantity__isnull=True).update(counted_quantity=None)
+        return Response({'reset': updated})
 
 
 class AdminOrdersViewSet(viewsets.ReadOnlyModelViewSet):
@@ -249,5 +425,10 @@ router.register('orders', AdminOrdersViewSet, basename='admin-orders')
 urlpatterns = [
     path('dashboard/', AdminDashboardView.as_view(), name='admin-dashboard'),
     path('metal-rates/', AdminMetalRatesView.as_view(), name='admin-metal-rates'),
+    path('inventory/', AdminInventoryView.as_view(), name='admin-inventory'),
+    path('inventory/scan/', AdminInventoryScanView.as_view(), name='admin-inventory-scan'),
+    path('inventory/adjust/', AdminInventoryAdjustmentView.as_view(), name='admin-inventory-adjust'),
+    path('inventory/reset-counts/', AdminInventoryResetCountsView.as_view(), name='admin-inventory-reset-counts'),
+    path('inventory/<str:stock_id>/reconcile/', AdminInventoryReconcileView.as_view(), name='admin-inventory-reconcile'),
     path('', include(router.urls)),
 ]

@@ -1,4 +1,4 @@
-import uuid
+﻿import uuid
 import requests
 from decimal import Decimal
 from django.conf import settings
@@ -89,7 +89,7 @@ class OrderListCreateView(APIView):
 
         # Reject COD above 50,000 INR
         if payment_method == 'cod' and total > 50000:
-            return Response({'detail': 'Cash on Delivery is only available for orders up to ₹50,000.'}, status=status.HTTP_400_BAD_REQUEST)
+            return Response({'detail': 'Cash on Delivery is only available for orders up to â‚¹50,000.'}, status=status.HTTP_400_BAD_REQUEST)
 
         order_status = Order.Status.CONFIRMED if payment_method == 'cod' else Order.Status.PENDING_PAYMENT
         order_number = f"KW{timezone.now().strftime('%y%m%d')}{str(uuid.uuid4().int)[:4]}"
@@ -179,3 +179,6 @@ class CancelOrderView(APIView):
             order.save(update_fields=['status', 'status_history', 'updated_at'])
             transaction.on_commit(lambda: send_order_email(order, event='status'))
         return Response(OrderSerializer(order).data)
+
+
+from .erp_views import ERPOrdersView, JobCardsView, JobCardStageView, UploadImageView  # noqa: F401

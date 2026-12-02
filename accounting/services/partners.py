@@ -1,0 +1,143 @@
+from datetime import date
+from decimal import Decimal
+from django.db import transaction
+from django.utils import timezone
+
+from accounting.models import PartnerConfig, PartnerTransaction
+from accounting.serializers import PartnerTransactionSerializer
+from core.base import make_code
+from core.services.partners_helper import DEFAULT_PARTNER_CONFIG
+from karigar.models import PartyLedgerEntry
+from karigar.models import UpadEntry
+
+
+def n(value):
+    try:
+        return float(value or 0)
+    except (TypeError, ValueError):
+        return 0.0
+
+
+def get_partner_config_dict():
+    config = {k: dict(v) for k, v in DEFAULT_PARTNER_CONFIG.items()}
+    for row in PartnerConfig.objects.all():
+        config[row.partner_key] = {
+            **(row.extra or {}),
+            "id": row.partner_id,
+            "name": row.name,
+            "phone": row.phone,
+        }
+    return config
+
+
+@transaction.atomic
+def save_partner_config(config):
+    for key, val in config.items():
+        if key not in ("partner1", "partner2") or not isinstance(val, dict):
+            continue
+        known = {"id", "name", "phone"}
+        extra = {k: v for k, v in val.items() if k not in known}
+        PartnerConfig.objects.update_or_create(
+            partner_key=key,
+            defaults={
+                "partner_id": val.get("id") or ("p1" if key == "partner1" else "p2"),
+                "name": str(val.get("name") or key),
+                "phone": str(val.get("phone") or ""),
+                "extra": extra,
+            },
+        )
+    return get_partner_config_dict()
+
+
+def partner_summary(config, rows):
+    summary = {}
+    for key, partner in config.items():
+        partner_id = partner.get("id", key)
+        collected = transferred = held = expenses = upad = 0.0
+        for tx in rows:
+            if tx.get("partnerId") != partner_id:
+                continue
+            amount = n(tx.get("amount"))
+            kind = tx.get("type")
+            if kind == "PERSONAL_COLLECTION":
+                collected += amount
+                if tx.get("status") == "HELD":
+                    held += amount
+                elif tx.get("status") == "TRANSFERRED":
+                    transferred += amount
+            elif kind == "POCKET_EXPENSE":
+                expenses += amount
+            elif kind == "COMPANY_UPAD":
+                upad += amount
+            elif kind == "TRANSFER_TO_COMPANY":
+                transferred += amount
+                held = max(0.0, held - amount)
+        net = held - expenses
+        summary[key] = {
+            **partner,
+            "totalCollected": collected,
+            "heldInPersonalAccount": held,
+            "transferredToCompany": transferred,
+            "pocketExpensesPaid": expenses,
+            "companyUpadTaken": upad,
+            "netPosition": net,
+            "statusLabel": "Owes to Company" if net > 0 else "Company Owes Partner" if net < 0 else "Settled",
+        }
+    return summary
+
+
+def partner_dashboard():
+    config = get_partner_config_dict()
+    rows = PartnerTransactionSerializer(PartnerTransaction.objects.active(), many=True).data
+    summary = partner_summary(config, rows)
+    return {
+        "config": config,
+        "summary": summary,
+        "totalFundsHeldOutside": sum(row["heldInPersonalAccount"] for row in summary.values()),
+        "totalPocketExpensesPending": sum(row["pocketExpensesPaid"] for row in summary.values()),
+        "transactions": rows,
+    }
+
+
+@transaction.atomic
+def create_partner_transaction(data):
+    serializer = PartnerTransactionSerializer(data=data)
+    serializer.is_valid(raise_exception=True)
+    tx = serializer.save()
+    if tx.tx_type == "COMPANY_UPAD":
+        UpadEntry.objects.create(
+            voucher_no=make_code("UPD"),
+            entry_date=tx.tx_date,
+            person_name=tx.partner_name or "Partner",
+            person_type="PARTNER",
+            upad_type="PARTNER_DRAWINGS",
+            amount=tx.amount,
+            purpose=tx.description or "Partner Upad",
+            partner_transaction_id=str(tx.pk),
+        )
+    return PartnerTransactionSerializer(tx).data
+
+
+@transaction.atomic
+def transfer_to_company(transaction_id, reference=None):
+    if not str(transaction_id).isdigit():
+        return None
+    tx = PartnerTransaction.objects.active().select_for_update().filter(pk=int(transaction_id)).first()
+    if not tx or tx.status == "TRANSFERRED":
+        return None
+    tx.status = "TRANSFERRED"
+    tx.transferred_at = timezone.now()
+    tx.transfer_reference = str(reference or "")
+    tx.save(update_fields=["status", "transferred_at", "transfer_reference", "updated_at"])
+
+    PartyLedgerEntry.objects.create(
+        voucher_no=make_code("PTR"),
+        entry_date=date.today().isoformat(),
+        party_type="PARTNER",
+        party_name=tx.partner_name or "Partner",
+        category="PARTNER_COLLECTION_TRANSFER",
+        transaction_type="CREDIT",
+        amount=tx.amount,
+        description="Partner collection transferred to company",
+    )
+    return PartnerTransactionSerializer(tx).data

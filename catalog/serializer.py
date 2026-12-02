@@ -1,10 +1,9 @@
 from rest_framework import serializers
-from kalashwet_backend.setting.serializer import MongoModelSerializer
 from pricing.services import compute_variant_price
 from .models import Category, Collection, Product, ProductMedia, Variant, Stone
 
 
-class CategorySerializer(MongoModelSerializer):
+class CategorySerializer(serializers.ModelSerializer):
     product_count = serializers.IntegerField(read_only=True)
     image = serializers.SerializerMethodField()
 
@@ -20,7 +19,7 @@ class CategorySerializer(MongoModelSerializer):
         return obj.image
 
 
-class CollectionSerializer(MongoModelSerializer):
+class CollectionSerializer(serializers.ModelSerializer):
     image = serializers.SerializerMethodField()
 
     class Meta:
@@ -35,7 +34,7 @@ class CollectionSerializer(MongoModelSerializer):
         return obj.image
 
 
-class StoneSerializer(MongoModelSerializer):
+class StoneSerializer(serializers.ModelSerializer):
     type = serializers.CharField(source='stone_type')
 
     class Meta:
@@ -43,13 +42,13 @@ class StoneSerializer(MongoModelSerializer):
         fields = ['type', 'count', 'carat', 'clarity', 'color', 'shape']
 
 
-class ProductMediaSerializer(MongoModelSerializer):
+class ProductMediaSerializer(serializers.ModelSerializer):
     class Meta:
         model = ProductMedia
         fields = ['id', 'image', 'kind', 'alt_text']
 
 
-class VariantSerializer(MongoModelSerializer):
+class VariantSerializer(serializers.ModelSerializer):
     price = serializers.SerializerMethodField()
     mrp = serializers.SerializerMethodField()
     price_breakup = serializers.SerializerMethodField()
@@ -77,7 +76,7 @@ class VariantSerializer(MongoModelSerializer):
         return self._get_price_data(obj)[2]
 
 
-class ProductSummarySerializer(MongoModelSerializer):
+class ProductSummarySerializer(serializers.ModelSerializer):
     category = serializers.CharField(source='category.slug')
     images = serializers.SerializerMethodField()
     price = serializers.SerializerMethodField()

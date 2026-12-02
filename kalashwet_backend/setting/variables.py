@@ -1,11 +1,5 @@
 import os
 
-from kalashwet_backend.setting.function import *
-
-ADMIN_PAGE_SIZE = get_int("ADMIN_PAGE_SIZE")
-WEB_LINK = os.environ.get('WEB_LINK')
-
-
 # --- Celery -------------------------------------------------------------------
 
 CELERY_BROKER_URL = os.environ.get('CELERY_BROKER_URL', 'redis://localhost:6379/0')
@@ -15,10 +9,6 @@ CELERY_TASK_SERIALIZER = 'json'
 CELERY_RESULT_SERIALIZER = 'json'
 CELERY_TIMEZONE = 'Asia/Kolkata'
 CELERY_BEAT_SCHEDULER = 'django_celery_beat.schedulers:DatabaseScheduler'
-
-
-# Static token for read-only monitoring access (see setting/permissions.py).
-LOGS_API_TOKEN = os.environ.get('LOGS_API_TOKEN', '')
 
 
 # --- Error email alerts ------------------------------------------------------

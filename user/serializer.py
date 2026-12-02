@@ -4,20 +4,19 @@ from rest_framework import serializers
 from rest_framework.exceptions import AuthenticationFailed
 from rest_framework_simplejwt.serializers import TokenRefreshSerializer
 from rest_framework_simplejwt.tokens import RefreshToken
-from kalashwet_backend.setting.serializer import MongoModelSerializer
 from .models import Role, RolePermission, User, Address
 from .rbac import module_tables, permission_matrix
 
 
 
-class RoleSerializer(MongoModelSerializer):
+class RoleSerializer(serializers.ModelSerializer):
     class Meta:
         model = Role
         fields = "__all__"
 
 
-class RolePermissionSerializer(MongoModelSerializer):
-    role = serializers.PrimaryKeyRelatedField(queryset=Role.objects.all(), pk_field=serializers.CharField(),)
+class RolePermissionSerializer(serializers.ModelSerializer):
+    role = serializers.PrimaryKeyRelatedField(queryset=Role.objects.all())
     role_name = serializers.CharField(source='role.role_name', read_only=True)
 
     class Meta:
@@ -47,8 +46,8 @@ class RolePermissionSerializer(MongoModelSerializer):
         return attrs
 
 
-class UserSerializer(MongoModelSerializer):
-    role = serializers.PrimaryKeyRelatedField(queryset=Role.objects.all(),pk_field=serializers.CharField(),required=False,allow_null=True,write_only=True,)
+class UserSerializer(serializers.ModelSerializer):
+    role = serializers.PrimaryKeyRelatedField(queryset=Role.objects.all(), required=False, allow_null=True, write_only=True)
     token = serializers.SerializerMethodField()
 
     class Meta:
@@ -107,7 +106,7 @@ class StaffAccountCreateSerializer(serializers.Serializer):
         )
 
 
-class UseDetailSerializer(MongoModelSerializer):
+class UseDetailSerializer(serializers.ModelSerializer):
     role = RoleSerializer(read_only=True)
 
     class Meta:
@@ -115,7 +114,7 @@ class UseDetailSerializer(MongoModelSerializer):
         exclude = ['password']
 
 
-class MeSerializer(MongoModelSerializer):
+class MeSerializer(serializers.ModelSerializer):
     """The signed-in user's own identity and rights, for /v1/me/."""
     role = RoleSerializer(read_only=True)
     permissions = serializers.SerializerMethodField()
@@ -136,7 +135,7 @@ class MeSerializer(MongoModelSerializer):
         return permission_matrix(obj)
 
 
-class AddressSerializer(MongoModelSerializer):
+class AddressSerializer(serializers.ModelSerializer):
     class Meta:
         model = Address
         fields = ['id', 'full_name', 'phone', 'line1', 'line2', 'city', 'state', 'pincode', 'is_default']

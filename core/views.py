@@ -1,0 +1,206 @@
+from rest_framework.permissions import IsAuthenticated
+from rest_framework.response import Response
+
+from core.base import ERPAPIView
+from core.permissions import IsERPStaff
+from core.services.access import (
+    MODULES,
+    ROLE_LEVELS,
+    get_access_control_payload,
+    perms,
+    role_for,
+    save_access_control,
+)
+from core.services.rates import fetch_live_rates, get_rates_dict, update_manual_rates
+from core.services.settings import (
+    add_setting_option,
+    get_settings_data,
+    remove_setting_option,
+    update_settings,
+)
+from core.services.system import (
+    audit_summary,
+    export_backup_payload,
+    reset_transactions_data,
+    restore_backup_payload,
+)
+
+
+class AccessMeView(ERPAPIView):
+    erp_module = "SECURITY"
+    erp_permission_key = "SECURITY"
+    permission_classes = [IsAuthenticated, IsERPStaff]
+
+    def get(self, request):
+        role = role_for(request.user)
+        permissions = perms(request.user)
+        is_super = bool(request.user.is_superuser)
+        access_state = "active" if (is_super or role) else "unassigned"
+        return Response({
+            "success": True,
+            "user": {
+                "id": str(request.user.pk),
+                "email": request.user.email,
+                "name": getattr(request.user, "name", "") or request.user.email,
+                "isSuperuser": is_super,
+            },
+            "role": role,
+            "permissions": permissions,
+            "accessState": access_state,
+            "isSuperuser": is_super,
+            "modules": [{"key": key, "label": label} for key, label in MODULES],
+        })
+
+
+class AccessCatalogView(ERPAPIView):
+    erp_module = "SECURITY"
+    erp_permission_key = "SECURITY"
+
+    def get(self, request):
+        return Response({
+            "success": True,
+            "modules": [{"key": key, "label": label} for key, label in MODULES],
+            "roleLevels": ROLE_LEVELS,
+        })
+
+
+class AccessControlView(ERPAPIView):
+    erp_module = "SECURITY"
+    erp_permission_key = "SECURITY"
+
+    def get(self, request):
+        return Response({"success": True, **get_access_control_payload()})
+
+    def put(self, request):
+        roles = request.data.get("roles") or []
+        assignments = request.data.get("assignments") or {}
+        if not isinstance(roles, list) or not isinstance(assignments, dict):
+            return self.error("roles must be a list and assignments must be an object.")
+        actor = role_for(request.user) or {"rank": 0}
+        saved = save_access_control(
+            roles=roles,
+            assignments=assignments,
+            actor_rank=int(actor.get("rank", 0)),
+            is_superuser=bool(request.user.is_superuser),
+        )
+        return Response({"success": True, "message": "Access control settings saved", **saved})
+
+    def post(self, request):
+        return self.put(request)
+
+
+class SettingsView(ERPAPIView):
+    erp_module = "ERP_SETTINGS"
+    erp_permission_key = "ERP_SETTINGS"
+
+    def get(self, request):
+        return self.respond(get_settings_data())
+
+    def put(self, request):
+        data, err = update_settings(request.data)
+        if err:
+            return self.error(err, status=400)
+        return self.respond(data, "Settings saved")
+
+    def post(self, request):
+        return self.put(request)
+
+    def patch(self, request):
+        return self.put(request)
+
+
+class SettingsOptionView(ERPAPIView):
+    erp_module = "ERP_SETTINGS"
+    erp_permission_key = "ERP_SETTINGS"
+
+    def post(self, request, category=None, option_type=None, identifier=None):
+        cat = category or request.data.get("category")
+        opt = option_type or request.data.get("optionType") or request.data.get("option_type")
+        item = request.data.get("item") if "item" in request.data else request.data.get("value", request.data)
+        rows, err = add_setting_option(cat, opt, item)
+        if err:
+            return self.error(err, status=400)
+        return self.respond(rows, "Option added")
+
+    def delete(self, request, category=None, option_type=None, identifier=None):
+        cat = category or request.query_params.get("category") or request.data.get("category")
+        opt = option_type or request.query_params.get("optionType") or request.data.get("optionType")
+        ident = identifier or request.query_params.get("id") or request.data.get("identifier") or ""
+        rows, err = remove_setting_option(cat, opt, str(ident))
+        if err:
+            return self.error(err, status=400)
+        return self.respond(rows, "Option removed")
+
+
+class RatesView(ERPAPIView):
+    erp_module = "RATES"
+    erp_permission_key = "RATES"
+
+    def get(self, request):
+        return self.respond(get_rates_dict())
+
+    def post(self, request):
+        updated = update_manual_rates(request.data or {})
+        if not updated:
+            return self.error("Invalid gold rate supplied", status=400)
+        return self.respond(updated, "Metal rates updated")
+
+    def put(self, request):
+        return self.post(request)
+
+
+class LiveRatesView(ERPAPIView):
+    erp_module = "RATES"
+    erp_permission_key = "RATES"
+    permission_classes = [IsAuthenticated, IsERPStaff]
+
+    def get(self, request):
+        try:
+            payload = fetch_live_rates()
+            return self.respond(payload.get("data", payload), source=payload.get("source"))
+        except Exception as exc:
+            return self.error(f"Failed to fetch live rates: {exc}", status=502)
+
+
+class SystemAuditView(ERPAPIView):
+    erp_module = "SYSTEM_AUDIT"
+    erp_permission_key = "SYSTEM_AUDIT"
+
+    def get(self, request):
+        return self.respond(audit_summary())
+
+
+class SystemBackupView(ERPAPIView):
+    erp_module = "SYSTEM_AUDIT"
+    erp_permission_key = "SYSTEM_AUDIT"
+
+    def get(self, request):
+        return self.respond(export_backup_payload())
+
+    def post(self, request):
+        if isinstance(request.data, dict) and "data" in request.data:
+            try:
+                return self.respond(restore_backup_payload(request.data), "Backup restored")
+            except ValueError as exc:
+                return self.error(str(exc), status=400)
+        return self.respond(export_backup_payload(), "Backup snapshot created", status=201)
+
+
+class SystemRestoreView(ERPAPIView):
+    erp_module = "SYSTEM_AUDIT"
+    erp_permission_key = "SYSTEM_AUDIT"
+
+    def post(self, request):
+        try:
+            result = restore_backup_payload(request.data)
+        except ValueError as exc:
+            return self.error(str(exc), status=400)
+        return self.respond(result, "System backup restored")
+
+
+class SystemResetView(ERPAPIView):
+    erp_module = "SYSTEM_AUDIT"
+    erp_permission_key = "SYSTEM_AUDIT"
+
+    def post(self, request):
+        return self.respond(reset_transactions_data(), "Transactional data reset")
