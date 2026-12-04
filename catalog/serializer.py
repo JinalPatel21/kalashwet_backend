@@ -94,7 +94,10 @@ class ProductSummarySerializer(serializers.ModelSerializer):
 
     def _get_cheapest_variant(self, obj):
         if not hasattr(obj, '_cheapest_variant'):
-            variants = list(obj.variants.filter(in_stock=True)) or list(obj.variants.all())
+            # Filter in Python so the view's prefetch_related('variants') is used
+            # (.filter() would run one query per product).
+            all_variants = list(obj.variants.all())
+            variants = [v for v in all_variants if v.in_stock] or all_variants
             cheapest = None
             lowest_price = float('inf')
             for v in variants:

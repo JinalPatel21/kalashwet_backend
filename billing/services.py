@@ -60,6 +60,7 @@ def apply_invoice_action(invoice_id, action, payload):
     invoice = find_invoice(invoice_id)
     if invoice is None:
         return None, None
+    invoice = TaxInvoice.objects.select_for_update().get(pk=invoice.pk)
     body = dict(payload)
     if action == "shipment":
         field_map = {
@@ -76,8 +77,9 @@ def apply_invoice_action(invoice_id, action, payload):
             invoice.shipment_status = str(body["status"])
     elif action == "refund":
         amount = number(body.get("amount", body.get("refundAmount")))
-        if amount <= 0 or amount > float(invoice.total_amount):
-            return None, "Refund amount must be positive and cannot exceed the invoice amount."
+        refundable = float(invoice.total_amount) - float(invoice.refunded_amount or 0)
+        if amount <= 0 or amount > refundable + 0.005:
+            return None, f"Refund amount must be positive and cannot exceed the remaining refundable amount (₹{max(0.0, refundable):,.2f})."
         refunds = list(invoice.refunds or [])
         refunds.append({
             "id": make_code("refund"),

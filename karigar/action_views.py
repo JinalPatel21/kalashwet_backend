@@ -2,7 +2,9 @@ from rest_framework.response import Response
 
 from core.base import ERPAPIView
 from karigar.serializers import PartyLedgerEntrySerializer
-from karigar.services.parties import balance_from_id, find_ledger_entry, party_statement, record_party_action
+from karigar.services.parties import (
+    balance_from_id, find_ledger_entry, material_balances, party_statement, record_party_action,
+)
 from karigar.services.upad import toggle_upad_settlement
 
 
@@ -67,3 +69,17 @@ class UpadSettleView(ERPAPIView):
         if row is None:
             return self.error("Upad record not found.", 404)
         return self.respond(row, f"Marked {row.get('personName')}'s Upad as {row.get('status')}")
+
+
+class MaterialBalanceView(ERPAPIView):
+    """GET /v1/karigars/material-balance - gold & diamonds held by each karigar."""
+    erp_module = "karigars"
+    erp_permission_key = "KARIGAR"
+
+    def get(self, request):
+        threshold = request.query_params.get("lossAlertPct")
+        try:
+            threshold = float(threshold) if threshold not in (None, "") else None
+        except ValueError:
+            return self.error("lossAlertPct must be a number.", 400)
+        return self.respond(material_balances(threshold))

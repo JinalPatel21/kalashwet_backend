@@ -30,6 +30,9 @@ from core.services.system import (
 )
 
 
+SUPERUSER_ONLY_RESTORE = "Only a central superuser can restore an ERP backup."
+
+
 class AccessMeView(ERPAPIView):
     erp_module = "SECURITY"
     erp_permission_key = "SECURITY"
@@ -199,6 +202,8 @@ class SystemBackupView(ERPAPIView):
 
     def post(self, request):
         if isinstance(request.data, dict) and "data" in request.data:
+            if not request.user.is_superuser:
+                return self.error(SUPERUSER_ONLY_RESTORE, status=403)
             try:
                 return self.respond(restore_backup_payload(request.data), "Backup restored")
             except ValueError as exc:
@@ -211,6 +216,8 @@ class SystemRestoreView(ERPAPIView):
     erp_permission_key = "SYSTEM_AUDIT"
 
     def post(self, request):
+        if not request.user.is_superuser:
+            return self.error(SUPERUSER_ONLY_RESTORE, status=403)
         try:
             result = restore_backup_payload(request.data)
         except ValueError as exc:
@@ -223,6 +230,8 @@ class SystemResetView(ERPAPIView):
     erp_permission_key = "SYSTEM_AUDIT"
 
     def post(self, request):
+        if not request.user.is_superuser:
+            return self.error("Only a central superuser can reset ERP data.", status=403)
         return self.respond(reset_transactions_data(), "Transactional data reset")
 
 

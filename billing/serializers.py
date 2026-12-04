@@ -1,6 +1,6 @@
 from datetime import date
 from decimal import Decimal
-from time import time
+from django.db import transaction
 from rest_framework import serializers
 
 from billing.models import Quotation, TaxInvoice
@@ -70,6 +70,8 @@ class TaxInvoiceSerializer(serializers.ModelSerializer):
             if cust.get("gstin") and "customerGstin" not in raw:
                 raw["customerGstin"] = "" if cust["gstin"] == "URP" else cust["gstin"]
 
+        tax_meta = self._server_totals(raw)
+
         if "totalAmount" in raw or not self.partial:
             total = _num(raw.get("totalAmount", 0))
             if total < 0:
@@ -84,6 +86,8 @@ class TaxInvoiceSerializer(serializers.ModelSerializer):
         metadata = {k: v for k, v in raw.items() if k not in known}
         if isinstance(nested_meta, dict):
             metadata = {**metadata, **nested_meta}
+        if tax_meta:
+            metadata = {**metadata, **tax_meta}
         validated = super().to_internal_value({k: v for k, v in raw.items() if k in known})
         if order_id and str(order_id).isdigit():
             from orders.models import ManufacturingOrder
@@ -94,20 +98,74 @@ class TaxInvoiceSerializer(serializers.ModelSerializer):
             validated["metadata"] = metadata
         return validated
 
-    def create(self, validated_data):
-        from core.services.settings import get_settings_data
-        from crm.models import CustomerProfile, CustomerRateBooking, LoyaltyTransaction, SchemeEnrollment
+    def _server_totals(self, raw):
+        """Fill invoice totals on the server; returns GST metadata to store.
 
+        * Line items priced by weight/rate (the ERP billing desk), or items
+          with no total sent: compute taxable, GST and total from the items
+          and other charges, ignoring any client-sent totals.
+        * A GST-inclusive total sent without a split (e.g. a web order):
+          derive the taxable value and GST from it.
+        Mutates `raw` in place.
+        """
+        from billing import totals as T
+
+        cent = Decimal("0.01")
+        items = raw.get("items")
+        has_items = isinstance(items, list) and any(isinstance(i, dict) for i in items)
+        rate = raw.get("gstRate") if raw.get("gstRate") not in (None, "") else T.default_gst_rate()
+
+        priced = has_items and any(
+            isinstance(i, dict) and any(i.get(k) not in (None, "") for k in T.COMPONENT_KEYS) for i in items
+        )
+        if has_items and (priced or "totalAmount" not in raw):
+            # Itemised invoice: the server's figures win over any client total.
+            for key in ("grandTotal", "finalAmount", "taxableAmount", "gstAmount", "subtotal"):
+                raw.pop(key, None)
+            result = T.compute_from_items(raw, rate, T.home_state_code())
+            line_totals = iter(result["line_totals"])
+            raw["items"] = [
+                {**item, "totalAmount": float(next(line_totals))} if isinstance(item, dict) else item
+                for item in items
+            ]
+            raw["subtotal"] = result["taxable"].quantize(cent)
+            raw["taxableAmount"] = result["taxable"].quantize(cent)
+            raw["gstAmount"] = result["gst"].quantize(cent)
+            raw["gstRate"] = result["gst_rate"].quantize(cent)
+            raw["totalAmount"] = result["total"].quantize(cent)
+            return T.apply_tax_metadata({}, result)
+
+        if "totalAmount" in raw and not self.partial and "taxableAmount" not in raw and "gstAmount" not in raw:
+            if T.is_zero_tax(raw):
+                total = T.dec(raw["totalAmount"])
+                raw.setdefault("subtotal", total)
+                raw["taxableAmount"], raw["gstAmount"], raw["gstRate"] = total, Decimal("0"), Decimal("0")
+                return {}
+            result = T.split_inclusive_total(raw["totalAmount"], rate, T.is_inter_state(raw, T.home_state_code()))
+            raw.setdefault("subtotal", result["taxable"])
+            raw["taxableAmount"] = result["taxable"]
+            raw["gstAmount"] = result["gst"].quantize(cent)
+            raw["gstRate"] = result["gst_rate"].quantize(cent)
+            return T.apply_tax_metadata({}, result)
+        return {}
+
+    def create(self, validated_data):
+        # Compliance checks first: they need no database and must reject the
+        # invoice before a serial number is consumed.
+        self._check_compliance(validated_data)
+        with transaction.atomic():
+            return self._create_invoice(validated_data)
+
+    @staticmethod
+    def _check_compliance(validated_data):
         meta = dict(validated_data.get("metadata") or {})
         total = float(validated_data.get("total_amount") or 0)
         paid = float(validated_data.get("paid_amount") or 0)
         pay_mode = str(meta.get("paymentMode") or "").lower()
-
         if "cash" in pay_mode and paid >= 200000:
             raise serializers.ValidationError({
                 "paidAmount": "Income Tax Section 269ST prohibits cash receipts of ₹2,00,000 or more on a single invoice."
             })
-
         gstin = (validated_data.get("customer_gstin") or "").strip()
         cust_pan = str(meta.get("customerPan") or (meta.get("customer") or {}).get("panNumber") or "").strip()
         if total >= 200000 and not gstin and not cust_pan and meta.get("enforcePmlaPan"):
@@ -115,9 +173,19 @@ class TaxInvoiceSerializer(serializers.ModelSerializer):
                 "customerPan": "PMLA KYC requires Customer PAN or GSTIN for invoices of ₹2,00,000 or more."
             })
 
-        tax_cfg = get_settings_data().get("tax") or {}
-        inv_prefix = str(tax_cfg.get("invoicePrefix") or "INV-KW").strip() or "INV-KW"
-        validated_data.setdefault("invoice_number", f"{inv_prefix}-{date.today():%Y%m%d}-{int(time()) % 10000:04d}")
+    def _create_invoice(self, validated_data):
+        from core.services.sequences import next_invoice_number
+        from crm.models import CustomerProfile, CustomerRateBooking, LoyaltyTransaction, SchemeEnrollment
+
+        meta = dict(validated_data.get("metadata") or {})
+        total = float(validated_data.get("total_amount") or 0)
+        paid = float(validated_data.get("paid_amount") or 0)
+
+        cust_pan = str(meta.get("customerPan") or (meta.get("customer") or {}).get("panNumber") or "").strip()
+
+        # GST invoices need a consecutive serial per financial year, so the
+        # server always assigns it; a client-sent number is ignored.
+        validated_data["invoice_number"] = next_invoice_number()
         validated_data.setdefault("invoice_date", date.today().isoformat())
         computed_status = "PAID" if total > 0 and paid >= total else ("PARTIAL" if paid > 0 else "UNPAID")
         validated_data.setdefault("payment_status", computed_status)
@@ -227,6 +295,8 @@ class TaxInvoiceSerializer(serializers.ModelSerializer):
         return invoice
 
     def update(self, instance, validated_data):
+        # A GST invoice's serial is fixed once issued.
+        validated_data.pop("invoice_number", None)
         meta = {**(instance.metadata or {}), **(validated_data.pop("metadata", {}) or {})}
         total = float(validated_data.get("total_amount", instance.total_amount) or 0)
         paid = float(validated_data.get("paid_amount", instance.paid_amount) or 0)

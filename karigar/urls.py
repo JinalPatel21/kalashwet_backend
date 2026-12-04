@@ -1,5 +1,5 @@
 from django.urls import path
-from karigar.action_views import PartyActionView, PartyLedgerAliasView, PartyStatementView, UpadSettleView
+from karigar.action_views import MaterialBalanceView, PartyActionView, PartyLedgerAliasView, PartyStatementView, UpadSettleView
 from karigar.views import (
     KarigarDetailView, KarigarsCollectionView,
     LedgerDetailView, LedgersView,
@@ -8,6 +8,7 @@ from karigar.views import (
 
 urlpatterns = [
     path("", KarigarsCollectionView.as_view(), name="karigar-list"),
+    path("material-balance", MaterialBalanceView.as_view(), name="karigar-material-balance"),
     path("ledgers/<str:pk>", PartyLedgerAliasView.as_view(), name="karigar-ledger-alias"),
     path("voucher/<str:pk>", PartyLedgerAliasView.as_view(), name="karigar-voucher-alias"),
     path("<str:pk>/statement", PartyStatementView.as_view(), name="karigar-statement"),

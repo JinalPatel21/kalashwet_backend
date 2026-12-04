@@ -5,6 +5,7 @@ from .views import (
     JobCardStageView,
     JobCardsView,
     OrderDetailView,
+    CartQuoteView,
     OrderListCreateView,
     UploadImageView,
 )
@@ -37,6 +38,7 @@ jobcards_urlpatterns = [
 ]
 
 urlpatterns = [
+    path('cart/quote/', CartQuoteView.as_view(), name='cart-quote'),
     path('orders/', OrderListCreateView.as_view(), name='order-list-create'),
     path('orders/<str:pk>/cancel/', CancelOrderView.as_view(), name='order-cancel'),
     path('orders/<str:pk>/', OrderDetailView.as_view(), name='order-detail'),

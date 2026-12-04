@@ -1,10 +1,9 @@
-import uuid
 from decimal import Decimal
 from django.urls import include, path
 from rest_framework import serializers, status, viewsets
 from rest_framework.decorators import action
 from rest_framework.parsers import FormParser, JSONParser, MultiPartParser
-from rest_framework.permissions import IsAdminUser
+from core.permissions import HasERPModuleAccess
 from rest_framework.response import Response
 from rest_framework.routers import DefaultRouter
 from rest_framework.views import APIView
@@ -19,13 +18,19 @@ from .models import (
 from orders.models import Order
 from orders.serializer import OrderSerializer
 from orders.notifications import send_order_email
+from core.services.sequences import next_order_number
 from pricing.models import Coupon, MetalRate
 from pricing.services import compute_variant_price, get_shipping_fee
 from user.models import User
 
 
+# Storefront admin endpoints (the kalashwet_admin panel). Every staff login
+# has is_staff, so IsAdminUser would open customer orders, coupons and stock
+# to all ERP staff; each view instead requires an ERP module permission.
 class AdminModelViewSet(viewsets.ModelViewSet):
-    permission_classes = [IsAdminUser]
+    # Staff need this ERP module permission, not just a staff login.
+    permission_classes = [HasERPModuleAccess]
+    erp_permission_key = 'STOREFRONT'
     parser_classes = [JSONParser, MultiPartParser, FormParser]
 
 
@@ -120,7 +125,9 @@ router.register('coupons', CouponAdminViewSet, basename='admin-coupons')
 
 
 class AdminDashboardView(APIView):
-    permission_classes = [IsAdminUser]
+    # Staff need this ERP module permission, not just a staff login.
+    permission_classes = [HasERPModuleAccess]
+    erp_permission_key = 'STOREFRONT'
 
     def get(self, request):
         orders = Order.objects.all()
@@ -134,7 +141,9 @@ class AdminDashboardView(APIView):
 
 
 class AdminMetalRatesView(APIView):
-    permission_classes = [IsAdminUser]
+    # Staff need this ERP module permission, not just a staff login.
+    permission_classes = [HasERPModuleAccess]
+    erp_permission_key = 'RATES'
 
     def get(self, request):
         from pricing.serializer import MetalRateSerializer
@@ -172,7 +181,9 @@ def inventory_stock_data(stock):
 
 
 class AdminInventoryView(APIView):
-    permission_classes = [IsAdminUser]
+    # Staff need this ERP module permission, not just a staff login.
+    permission_classes = [HasERPModuleAccess]
+    erp_permission_key = 'INVENTORY'
 
     def get(self, request):
         stocks = list(InventoryStock.objects.select_related('variant', 'variant__product').all())
@@ -206,7 +217,9 @@ class AdminInventoryView(APIView):
 
 
 class AdminInventoryScanView(APIView):
-    permission_classes = [IsAdminUser]
+    # Staff need this ERP module permission, not just a staff login.
+    permission_classes = [HasERPModuleAccess]
+    erp_permission_key = 'INVENTORY'
 
     def post(self, request):
         code = str(request.data.get('code', '')).strip()
@@ -242,7 +255,9 @@ class AdminInventoryScanView(APIView):
 
 
 class AdminInventoryAdjustmentView(APIView):
-    permission_classes = [IsAdminUser]
+    # Staff need this ERP module permission, not just a staff login.
+    permission_classes = [HasERPModuleAccess]
+    erp_permission_key = 'INVENTORY'
 
     def post(self, request):
         variant_id = str(request.data.get('variant_id', '')).strip()
@@ -272,7 +287,9 @@ class AdminInventoryAdjustmentView(APIView):
 
 
 class AdminInventoryReconcileView(APIView):
-    permission_classes = [IsAdminUser]
+    # Staff need this ERP module permission, not just a staff login.
+    permission_classes = [HasERPModuleAccess]
+    erp_permission_key = 'INVENTORY'
 
     def post(self, request, stock_id):
         stock = InventoryStock.objects.filter(pk=stock_id).select_related('variant', 'variant__product').first()
@@ -297,7 +314,9 @@ class AdminInventoryReconcileView(APIView):
 
 
 class AdminInventoryResetCountsView(APIView):
-    permission_classes = [IsAdminUser]
+    # Staff need this ERP module permission, not just a staff login.
+    permission_classes = [HasERPModuleAccess]
+    erp_permission_key = 'INVENTORY'
 
     def post(self, request):
         updated = InventoryStock.objects.exclude(counted_quantity__isnull=True).update(counted_quantity=None)
@@ -305,7 +324,9 @@ class AdminInventoryResetCountsView(APIView):
 
 
 class AdminOrdersViewSet(viewsets.ReadOnlyModelViewSet):
-    permission_classes = [IsAdminUser]
+    # Staff need this ERP module permission, not just a staff login.
+    permission_classes = [HasERPModuleAccess]
+    erp_permission_key = 'STOREFRONT'
     serializer_class = OrderSerializer
     queryset = Order.objects.all().select_related('user').order_by('-created_at')
 
@@ -371,7 +392,7 @@ class AdminOrdersViewSet(viewsets.ReadOnlyModelViewSet):
         shipping = get_shipping_fee()
         order = Order.objects.create(
             user=customer,
-            number=f"KW{now.strftime('%y%m%d')}{str(uuid.uuid4().int)[:4]}",
+            number=next_order_number(),
             status=Order.Status.PENDING_PAYMENT,
             source=Order.Source.DRAFT_ORDER,
             items=items,

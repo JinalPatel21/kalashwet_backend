@@ -227,6 +227,8 @@ def _create_purchase_stock_items(receipt, items):
                 total_pieces=pieces,
                 available_pieces=pieces,
                 rate_per_carat=_to_dec(raw.get("ratePerCarat") or raw.get("rate_per_carat") or 0),
+                supplier_name=receipt.supplier_name,
+                voucher_number=receipt.receipt_number,
                 location=raw.get("location") or "Diamond Safe",
                 status="IN_STOCK",
             )

@@ -66,6 +66,8 @@ class DiamondLot(ActiveModel):
     total_pieces = models.PositiveIntegerField(default=0)
     available_pieces = models.PositiveIntegerField(default=0)
     rate_per_carat = MoneyField()
+    supplier_name = models.CharField(max_length=160, blank=True, default="")
+    voucher_number = models.CharField(max_length=80, db_index=True, blank=True, default="")
     location = models.CharField(max_length=120, blank=True, default="Diamond Safe")
     status = models.CharField(max_length=40, default="IN_STOCK", db_index=True)
     pending_transfer_id = models.CharField(max_length=80, blank=True, default="")

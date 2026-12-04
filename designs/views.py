@@ -145,6 +145,7 @@ class CustomRequestCadReviewView(ERPAPIView):
 class PublicCadApprovalView(ERPAPIView):
     """Tokenized public client link to view & approve/revise a custom CAD design."""
     permission_classes = [AllowAny]
+    throttle_scope = "public_lookup"
 
     @staticmethod
     def _find_by_token(token):

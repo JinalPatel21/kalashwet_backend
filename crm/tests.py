@@ -1,4 +1,4 @@
-from django.test import SimpleTestCase
+from django.test import SimpleTestCase, TestCase
 from django.urls import resolve
 
 
@@ -66,34 +66,6 @@ class NewModulesSmokeAndRoutingTests(SimpleTestCase):
         self.assertEqual(float(rows[0]["credit"]), 25000.0)
         self.assertEqual(float(rows[1]["debit"]), 15000.0)
 
-    def test_invoice_compliance_guards_269st_and_pmla_pan(self):
-        from rest_framework import serializers as drf_serializers
-        from billing.serializers import TaxInvoiceSerializer
-
-        # 1. Section 269ST: Cash >= 2,00,000 blocked
-        ser_cash = TaxInvoiceSerializer(data={
-            "customerName": "Walk-in Client",
-            "totalAmount": 250000,
-            "advancePaid": 200000,
-            "paymentMode": "Cash",
-            "metadata": {"enforcePmlaPan": True, "customerPan": "ABCDE1234F"},
-        })
-        self.assertTrue(ser_cash.is_valid(), ser_cash.errors)
-        with self.assertRaises(drf_serializers.ValidationError):
-            ser_cash.create(ser_cash.validated_data)
-
-        # 2. PMLA KYC: Total >= 2,00,000 without PAN or GSTIN blocked when nested metadata.enforcePmlaPan is True
-        ser_pmla = TaxInvoiceSerializer(data={
-            "customerName": "Walk-in Client",
-            "totalAmount": 250000,
-            "advancePaid": 100000,
-            "paymentMode": "Bank Transfer",
-            "metadata": {"enforcePmlaPan": True, "customerPan": ""},
-        })
-        self.assertTrue(ser_pmla.is_valid(), ser_pmla.errors)
-        with self.assertRaises(drf_serializers.ValidationError):
-            ser_pmla.create(ser_pmla.validated_data)
-
     def test_rbac_modules_and_dynamic_settings_include_new_domains(self):
         from core.services.access import MODULES
         from core.services.settings import DEFAULT_DYNAMIC_BRANCHES
@@ -139,3 +111,34 @@ class NewModulesSmokeAndRoutingTests(SimpleTestCase):
             })
         self.assertEqual(out["recipientName"], "Meera")
         self.assertEqual(out["channel"], "WHATSAPP")
+
+
+class InvoiceComplianceTests(TestCase):
+    # Validation reads the configured GST rate from settings, so this needs the DB.
+    def test_invoice_compliance_guards_269st_and_pmla_pan(self):
+        from rest_framework import serializers as drf_serializers
+        from billing.serializers import TaxInvoiceSerializer
+
+        # 1. Section 269ST: Cash >= 2,00,000 blocked
+        ser_cash = TaxInvoiceSerializer(data={
+            "customerName": "Walk-in Client",
+            "totalAmount": 250000,
+            "advancePaid": 200000,
+            "paymentMode": "Cash",
+            "metadata": {"enforcePmlaPan": True, "customerPan": "ABCDE1234F"},
+        })
+        self.assertTrue(ser_cash.is_valid(), ser_cash.errors)
+        with self.assertRaises(drf_serializers.ValidationError):
+            ser_cash.create(ser_cash.validated_data)
+
+        # 2. PMLA KYC: Total >= 2,00,000 without PAN or GSTIN blocked when nested metadata.enforcePmlaPan is True
+        ser_pmla = TaxInvoiceSerializer(data={
+            "customerName": "Walk-in Client",
+            "totalAmount": 250000,
+            "advancePaid": 100000,
+            "paymentMode": "Bank Transfer",
+            "metadata": {"enforcePmlaPan": True, "customerPan": ""},
+        })
+        self.assertTrue(ser_pmla.is_valid(), ser_pmla.errors)
+        with self.assertRaises(drf_serializers.ValidationError):
+            ser_pmla.create(ser_pmla.validated_data)

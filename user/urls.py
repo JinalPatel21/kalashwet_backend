@@ -1,12 +1,11 @@
 from django.urls import path
-from rest_framework_simplejwt.views import TokenRefreshView
 from . import views
 
 urlpatterns = [
     # Customer storefront auth
     path('auth/login/', views.CustomerLoginView.as_view(), name='customer-login'),
     path('auth/register/', views.CustomerRegisterView.as_view(), name='customer-register'),
-    path('auth/refresh/', TokenRefreshView.as_view(), name='token-refresh'),
+    path('auth/refresh/', views.ThrottledTokenRefreshView.as_view(), name='token-refresh'),
     path('auth/otp/send/', views.SendOtpView.as_view(), name='send-otp'),
     path('auth/otp/verify/', views.VerifyOtpView.as_view(), name='verify-otp'),
     path('me/', views.MeView.as_view(), name='me'),

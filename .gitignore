@@ -11,3 +11,4 @@ static_cdn/
 .env
 logs/
 celerybeat-schedule.*
+private_backups/

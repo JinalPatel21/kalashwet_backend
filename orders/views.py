@@ -1,14 +1,14 @@
-﻿import uuid
 import requests
 from decimal import Decimal
 from django.conf import settings
 from django.db import transaction
 from django.utils import timezone
 from rest_framework import generics, status
-from rest_framework.permissions import IsAuthenticated
+from rest_framework.permissions import AllowAny, IsAuthenticated
 from rest_framework.response import Response
 from rest_framework.views import APIView
 from catalog.models import Variant
+from core.services.sequences import next_order_number
 from pricing.services import compute_variant_price, evaluate_coupon, get_shipping_fee
 from .models import Order
 from .notifications import send_order_email
@@ -42,12 +42,17 @@ class OrderListCreateView(APIView):
         subtotal = 0
 
         for item in items_payload:
-            variant_id = str(item.get('variant_id', ''))
-            quantity = max(1, min(5, int(item.get('quantity', 1))))
+            if not isinstance(item, dict):
+                return Response({'items': ['Each item must be an object.']}, status=status.HTTP_400_BAD_REQUEST)
+            variant_id = str(item.get('variant_id', '')).strip()
+            try:
+                quantity = max(1, min(5, int(item.get('quantity', 1))))
+            except (TypeError, ValueError):
+                return Response({'items': ['Quantity must be a whole number.']}, status=status.HTTP_400_BAD_REQUEST)
 
-            variant = Variant.objects.filter(pk=variant_id).first()
-            if not variant:
-                return Response({'detail': f'Variant {variant_id} does not exist.'}, status=status.HTTP_400_BAD_REQUEST)
+            variant = Variant.objects.filter(pk=variant_id).first() if variant_id.isdigit() else None
+            if not variant or not variant.product.is_active:
+                return Response({'detail': f'Item {variant_id} is no longer available.'}, status=status.HTTP_400_BAD_REQUEST)
 
             if not variant.in_stock:
                 return Response({'detail': f'Variant {variant.sku} is out of stock.'}, status=status.HTTP_400_BAD_REQUEST)
@@ -89,10 +94,10 @@ class OrderListCreateView(APIView):
 
         # Reject COD above 50,000 INR
         if payment_method == 'cod' and total > 50000:
-            return Response({'detail': 'Cash on Delivery is only available for orders up to â‚¹50,000.'}, status=status.HTTP_400_BAD_REQUEST)
+            return Response({'detail': 'Cash on Delivery is only available for orders up to ₹50,000.'}, status=status.HTTP_400_BAD_REQUEST)
 
         order_status = Order.Status.CONFIRMED if payment_method == 'cod' else Order.Status.PENDING_PAYMENT
-        order_number = f"KW{timezone.now().strftime('%y%m%d')}{str(uuid.uuid4().int)[:4]}"
+        order_number = next_order_number()
         razorpay_order_id = ''
         if payment_method == 'razorpay':
             if not settings.RAZORPAY_KEY_ID or not settings.RAZORPAY_KEY_SECRET:
@@ -104,7 +109,7 @@ class OrderListCreateView(APIView):
                     json={
                         'amount': int(total * 100),
                         'currency': 'INR',
-                        'receipt': f"KW{timezone.now().strftime('%y%m%d')}{str(uuid.uuid4().int)[:8]}",
+                        'receipt': order_number,
                     },
                     timeout=10,
                 )
@@ -144,6 +149,41 @@ class OrderListCreateView(APIView):
         return Response(res_data, status=status.HTTP_201_CREATED)
 
 
+class CartQuoteView(APIView):
+    """Current price and availability for cart lines.
+
+    The storefront keeps the cart in the browser with the price seen when an
+    item was added; gold rates move daily, so the cart re-quotes from here
+    (the same pricing order creation uses) before showing totals.
+    """
+    permission_classes = [AllowAny]
+    authentication_classes = []
+    throttle_scope = 'cart_quote'
+    MAX_ITEMS = 50
+
+    def post(self, request):
+        raw_ids = request.data.get('variant_ids') if isinstance(request.data, dict) else None
+        if not isinstance(raw_ids, list) or len(raw_ids) > self.MAX_ITEMS:
+            return Response({'variant_ids': [f'Send a list of up to {self.MAX_ITEMS} variant ids.']},
+                            status=status.HTTP_400_BAD_REQUEST)
+        ids = {str(v).strip() for v in raw_ids if str(v).strip().isdigit()}
+        variants = Variant.objects.select_related('product').filter(pk__in=ids)
+        found = {}
+        for variant in variants:
+            price, _, _ = compute_variant_price(variant)
+            found[str(variant.pk)] = {
+                'variant_id': str(variant.pk),
+                'unit_price': price,
+                'in_stock': bool(variant.in_stock),
+                'available': bool(variant.product.is_active),
+            }
+        items = [
+            found.get(str(v).strip(), {'variant_id': str(v), 'unit_price': None, 'in_stock': False, 'available': False})
+            for v in raw_ids
+        ]
+        return Response({'items': items})
+
+
 class OrderDetailView(generics.RetrieveAPIView):
     permission_classes = [IsAuthenticated]
     serializer_class = OrderSerializer
@@ -160,6 +200,22 @@ class CancelOrderView(APIView):
     permission_classes = [IsAuthenticated]
 
     def post(self, request, pk):
+        if not str(pk).isdigit():
+            return Response({'detail': 'Order not found.'}, status=status.HTTP_404_NOT_FOUND)
+        pending = Order.objects.filter(
+            pk=pk, user=request.user, status=Order.Status.PENDING_PAYMENT, payment_method='razorpay',
+        ).exclude(razorpay_order_id='').first()
+        if pending and settings.RAZORPAY_KEY_ID and settings.RAZORPAY_KEY_SECRET:
+            # The customer may have paid without the confirmation reaching us
+            # yet (tab closed, webhook delayed). Ask Razorpay before cancelling
+            # so a paid order is never cancelled with the money kept.
+            from payments.services import razorpay_order_has_payment
+            has_payment = razorpay_order_has_payment(pending.razorpay_order_id)
+            if has_payment is None:
+                return Response({'detail': 'We could not confirm the payment status right now. Please try again in a few minutes.'}, status=status.HTTP_503_SERVICE_UNAVAILABLE)
+            if has_payment:
+                return Response({'detail': 'A payment for this order is being processed, so it cannot be cancelled online. Please refresh shortly or contact support.'}, status=status.HTTP_409_CONFLICT)
+
         with transaction.atomic():
             order = Order.objects.select_for_update().filter(pk=pk, user=request.user).first()
             if not order:

@@ -1,8 +1,9 @@
 from datetime import timedelta
 import secrets
+from django.db import IntegrityError, transaction
 from django.utils import timezone
 from rest_framework import generics, status
-from rest_framework.permissions import AllowAny, IsAuthenticated
+from rest_framework.permissions import SAFE_METHODS, AllowAny, IsAuthenticated
 from rest_framework.response import Response
 from rest_framework.views import APIView
 from rest_framework_simplejwt.tokens import RefreshToken
@@ -11,6 +12,7 @@ from kalashwet_backend.setting.filters import filterable_fields, searchable_fiel
 from kalashwet_backend.setting.mixins import StatusMessageUpdateMixin
 from kalashwet_backend.setting.permissions import HasModulePermission
 from .models import Address, OtpCode, User
+from .phones import phone_lookup_values
 from .serializer import *
 
 
@@ -18,16 +20,15 @@ class ThrottledTokenObtainPairView(TokenObtainPairView):
     """POST /v1/auth/login/, rate limited.
 
     Nothing else stands between a guessed password and an account: there is
-    no lockout, and ACCESS_TOKEN_LIFETIME is seven days, so one success buys
-    a week. The scope's rate lives in DEFAULT_THROTTLE_RATES.
+    no lockout. The scope's rate lives in DEFAULT_THROTTLE_RATES.
     """
     throttle_scope = 'login'
 
 
 class ThrottledTokenRefreshView(TokenRefreshView):
-    """Refresh is the same target by another door - a stolen refresh token is
-    valid for its full lifetime, since BLACKLIST_AFTER_ROTATION is off."""
-    throttle_scope = 'login'
+    """POST /v1/auth/refresh/, rate limited. Clients renew hourly, so a
+    modest per-IP rate covers a busy shop behind one connection."""
+    throttle_scope = 'token_refresh'
 
 
 class MeView(generics.RetrieveUpdateAPIView):
@@ -183,9 +184,23 @@ class StaffAccountCreateView(APIView):
 
 
 class UserDetailView(StatusMessageUpdateMixin, generics.RetrieveUpdateDestroyAPIView):
+    """Admin read/update/delete of a single account.
+
+    Only a superuser may change or delete staff and superuser accounts.
+    Otherwise any role holding `user.change` could reset a superuser's
+    password (or an ERP admin's, since ERP access follows the login) and
+    sign in as them. Non-superusers get a 404 for those accounts on writes.
+    """
     permission_classes = [HasModulePermission]
     queryset = User.objects.all()
     serializer_class = UserSerializer
+
+    def get_queryset(self):
+        queryset = super().get_queryset()
+        user = self.request.user
+        if self.request.method not in SAFE_METHODS and not user.is_superuser:
+            queryset = queryset.filter(is_superuser=False, is_staff=False)
+        return queryset
 
 
 class CustomerLoginView(APIView):
@@ -200,7 +215,8 @@ class CustomerLoginView(APIView):
         if not username or not password:
             return Response({'detail': 'Username and password are required.'}, status=status.HTTP_400_BAD_REQUEST)
 
-        user = User.objects.filter(email__iexact=username).first() or User.objects.filter(phone=username).first()
+        user = (User.objects.filter(email__iexact=username).first()
+                or User.objects.filter(phone__in=phone_lookup_values(username)).first())
         if not user or not user.check_password(password):
             return Response({'detail': 'Invalid email/mobile or password.'}, status=status.HTTP_401_UNAUTHORIZED)
 
@@ -218,6 +234,7 @@ class CustomerRegisterView(APIView):
     """POST /v1/auth/register/ - registers a customer account."""
     permission_classes = [AllowAny]
     serializer_class = CustomerRegisterSerializer
+    throttle_scope = 'register'
 
     def post(self, request):
         serializer = self.serializer_class(data=request.data)
@@ -229,14 +246,20 @@ class CustomerRegisterView(APIView):
         phone = data.get('phone', '').strip() or None
         name = f"{data.get('first_name', '')} {data.get('last_name', '')}".strip()
 
-        user = User.objects.create_user(
-            email=email,
-            phone=phone,
-            first_name=data.get('first_name', ''),
-            last_name=data.get('last_name', ''),
-            name=name,
-            password=data.get('password'),
-        )
+        try:
+            with transaction.atomic():
+                user = User.objects.create_user(
+                    email=email,
+                    phone=phone,
+                    first_name=data.get('first_name', ''),
+                    last_name=data.get('last_name', ''),
+                    name=name,
+                    password=data.get('password'),
+                )
+        except IntegrityError:
+            # Two sign-ups for the same email/phone raced past validation.
+            return Response({'detail': 'An account with this email or phone already exists.'},
+                            status=status.HTTP_400_BAD_REQUEST)
         refresh = RefreshToken.for_user(user)
         return Response({
             'access': str(refresh.access_token),

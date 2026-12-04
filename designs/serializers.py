@@ -2,14 +2,15 @@ import json
 from pathlib import Path
 from uuid import uuid4
 
-from django.core.files.storage import default_storage
 from rest_framework import serializers
 
 from designs.models import CustomDesignRequest, Design
+from core.uploads import CAD, IMAGE, VIDEO, detect_extension, save_upload
 
 
 class DesignSerializer(serializers.ModelSerializer):
     UPLOAD_FIELDS = ("images", "cadRhino", "cadStl", "video")
+    UPLOAD_KINDS = {"images": {IMAGE}, "cadRhino": {CAD}, "cadStl": {CAD}, "video": {VIDEO}}
 
     designNumber = serializers.CharField(source="design_number", required=False)
     imageUrl = serializers.CharField(source="image_url", required=False, allow_blank=True)
@@ -53,13 +54,14 @@ class DesignSerializer(serializers.ModelSerializer):
             max_bytes = 32 * 1024 * 1024 if key in {"cadRhino", "cadStl", "video"} else 8 * 1024 * 1024
             if any(item.size > max_bytes for item in values):
                 raise serializers.ValidationError({key: f"Each uploaded file must be {max_bytes // (1024 * 1024)} MB or smaller."})
+            kinds = self.UPLOAD_KINDS[key]
+            if any(detect_extension(item, kinds) is None for item in values):
+                raise serializers.ValidationError({key: f"Unsupported file type. Allowed: {', '.join(sorted(kinds))}."})
         return attrs
 
     @staticmethod
-    def _save_file(upload, folder):
-        safe_name = Path(upload.name).name.replace(" ", "-")
-        saved = default_storage.save(f"{folder}/{safe_name}", upload)
-        return default_storage.url(saved)
+    def _save_file(upload, folder, kinds):
+        return save_upload(upload, folder, kinds)
 
     def _apply_uploads(self, validated_data, instance=None):
         request = self.context.get("request")
@@ -67,7 +69,7 @@ class DesignSerializer(serializers.ModelSerializer):
         files = dict(instance.files or {}) if instance else {}
         images = uploads.getlist("images") if uploads else []
         if images:
-            files["images"] = [self._save_file(item, "erp/designs/images") for item in images]
+            files["images"] = [self._save_file(item, "erp/designs/images", {IMAGE}) for item in images]
         elif validated_data.get("image_url") and not files.get("images"):
             files["images"] = [validated_data["image_url"]]
         validated_data["files"] = files
@@ -80,7 +82,7 @@ class DesignSerializer(serializers.ModelSerializer):
                 validated_data[target] = {
                     "name": upload.name,
                     "contentType": upload.content_type,
-                    "data": self._save_file(upload, folder),
+                    "data": self._save_file(upload, folder, self.UPLOAD_KINDS[field]),
                 }
 
     def create(self, validated_data):
@@ -141,6 +143,8 @@ class CustomDesignRequestSerializer(serializers.ModelSerializer):
             raise serializers.ValidationError({"referenceFiles": "Upload up to four reference images."})
         if any(file.size > 8 * 1024 * 1024 for file in files):
             raise serializers.ValidationError({"referenceFiles": "Each reference image must be 8 MB or smaller."})
+        if any(detect_extension(file, {IMAGE}) is None for file in files):
+            raise serializers.ValidationError({"referenceFiles": "Reference files must be JPEG, PNG, WebP or GIF images."})
         return attrs
 
     def create(self, validated_data):
@@ -149,9 +153,8 @@ class CustomDesignRequestSerializer(serializers.ModelSerializer):
         if files:
             references = []
             for upload in files:
-                safe_name = Path(upload.name).name.replace(" ", "-")
-                saved = default_storage.save(f"erp/custom-requests/{safe_name}", upload)
-                references.append({"name": upload.name, "contentType": upload.content_type, "url": default_storage.url(saved)})
+                url = save_upload(upload, "erp/custom-requests", {IMAGE}, field="referenceFiles")
+                references.append({"name": Path(upload.name).name, "contentType": upload.content_type, "url": url})
             validated_data["reference_files"] = references
         return super().create(validated_data)
 

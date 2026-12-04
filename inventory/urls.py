@@ -2,7 +2,7 @@ from django.urls import path
 from .views import (InventoryStockView, InventoryStockDetailView, InventoryStatusView, InventoryOverviewView,
                     AvailableResourcesView, InventoryCountView, InventoryScanView, InventoryBulkScanView,
                     InventoryFinishView, ClearInventoryView, DiamondCertificateView, DiamondCertificateDetailView,
-                    StoneAssortmentView)
+                    StoneAssortmentView, RefineScrapView)
 urlpatterns=[
  path("overview",InventoryOverviewView.as_view()),
  path("available-resources",AvailableResourcesView.as_view()),
@@ -18,6 +18,7 @@ urlpatterns=[
  path("jewellery/<str:pk>/status",InventoryStatusView.as_view(category="jewellery")),
  path("jewellery/<str:pk>",InventoryStockDetailView.as_view(category="jewellery")),
  path("bullion",InventoryStockView.as_view(category="bullion")),
+ path("bullion/<str:pk>/refine",RefineScrapView.as_view()),
  path("bullion/<str:pk>",InventoryStockDetailView.as_view(category="bullion")),
  path("diamonds",InventoryStockView.as_view(category="diamonds")),
  path("diamonds/<str:pk>",InventoryStockDetailView.as_view(category="diamonds")),

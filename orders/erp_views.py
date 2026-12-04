@@ -1,3 +1,4 @@
+import math
 from datetime import date
 from decimal import Decimal
 from django.db import transaction
@@ -7,6 +8,7 @@ from core.base import ERPAPIView, ERPListAPIView, make_code, now_iso
 from karigar.models import PartyLedgerEntry
 from orders.models import JobCard, ManufacturingOrder
 from orders.serializer import JobCardSerializer
+from inventory.services import StockRuleError
 from orders.utils import (
     build_invoice_items_from_order,
     find_manufacturing_order,
@@ -14,6 +16,38 @@ from orders.utils import (
     save_manufacturing_order,
     update_job_card_stage,
 )
+
+
+def _finite(value):
+    """float() that rejects NaN/Infinity, which would corrupt decimal columns."""
+    number = float(value)
+    if not math.isfinite(number):
+        raise ValueError("Non-finite number")
+    return number
+
+
+def _workflow_conflict(instance, workflow, action):
+    """Return (message, extra) when `action` would repeat or skip a step, else None."""
+    factory = workflow.get("factoryData") or workflow.get("factoryIssue") or {}
+    issued = bool(factory.get("issuedAt")) or JobCard.objects.active().filter(order=instance).exists()
+    if action == "issue-factory" and issued:
+        return "Metal has already been issued to the factory for this order.", {}
+    if action == "receive-factory":
+        if not issued:
+            return "Issue metal to the factory before receiving the finished piece.", {}
+        if factory.get("receivedAt"):
+            return "The finished piece has already been received from the factory.", {}
+    if action == "inward-stock" and (workflow.get("stockData") or {}).get("stockId"):
+        return "This order has already been inwarded to stock.", {}
+    if action == "deliver" and (str(instance.status).upper() == "DELIVERED" or (workflow.get("deliveryData") or {}).get("deliveredAt")):
+        return "This order has already been delivered.", {}
+    if action == "generate-invoice" and workflow.get("invoiceId"):
+        from billing.models import TaxInvoice
+        from billing.serializers import TaxInvoiceSerializer
+        existing = TaxInvoice.objects.active().filter(pk=workflow["invoiceId"]).first() if str(workflow["invoiceId"]).isdigit() else None
+        if existing:
+            return f"Invoice {existing.invoice_number} already exists for this order.", {"invoice": TaxInvoiceSerializer(existing).data}
+    return None
 
 
 class ERPOrdersView(ERPAPIView):
@@ -31,7 +65,15 @@ class ERPOrdersView(ERPAPIView):
 
     def post(self, request, pk=None):
         if self.action:
-            return self._workflow(request, pk, self.action)
+            from inventory.services import InsufficientStock
+            try:
+                return self._workflow(request, pk, self.action)
+            except InsufficientStock as exc:
+                return self.error(str(exc), 409)
+            except StockRuleError as exc:
+                return self.error(str(exc), 400)
+            except (ValueError, TypeError, ArithmeticError, AttributeError):
+                return self.error("Invalid number or field in the request.", 400)
         instance = save_manufacturing_order(request.data)
         payload = order_payload(instance)
         return self.respond(payload, "Order created.", 201, order=payload)
@@ -81,16 +123,23 @@ class ERPOrdersView(ERPAPIView):
         instance = find_manufacturing_order(pk)
         if not instance:
             return self.error("Order not found.", 404)
+        # Lock the order so two clicks / two staff can't run the same step twice.
+        instance = ManufacturingOrder.objects.select_for_update().get(pk=instance.pk)
         body = dict(request.data)
         workflow = dict(instance.workflow or {})
         now_ts = now_iso()
 
+        blocked = _workflow_conflict(instance, workflow, action)
+        if blocked:
+            message, extra = blocked
+            return self.error(message, 409, **extra)
+
         if action == "issue-factory":
             instance.status = "IN_FACTORY_PRODUCTION"
-            raw_gold_wt = max(0.0, float(body.get("issuedGoldWeight") or 0))
+            raw_gold_wt = max(0.0, _finite(body.get("issuedGoldWeight") or 0))
             dia_items = body.get("diamondItems") or []
-            dia_cts = float(body.get("issuedDiamondCarats") or body.get("diamondCarats") or sum(float(i.get("carats") or 0) for i in dia_items))
-            dia_pcs = int(float(body.get("issuedDiamondPieces") or body.get("diamondPieces") or sum(float(i.get("pieces") or 0) for i in dia_items)))
+            dia_cts = _finite(body.get("issuedDiamondCarats") or body.get("diamondCarats") or sum(_finite(i.get("carats") or 0) for i in dia_items))
+            dia_pcs = int(_finite(body.get("issuedDiamondPieces") or body.get("diamondPieces") or sum(_finite(i.get("pieces") or 0) for i in dia_items)))
             workflow["factoryData"] = {
                 **body,
                 "issuedGoldWeight": raw_gold_wt,
@@ -104,20 +153,10 @@ class ERPOrdersView(ERPAPIView):
             karigar_name = body.get("karigarName") or "Workshop Karigar"
             karigar_id = str(body.get("karigarId") or "")
             if gold_wt > 0:
-                from inventory.models import BullionStock, StockMovement
-                bullion = BullionStock.objects.active().filter(status="IN_STOCK", weight_grams__gt=0).order_by("-weight_grams").first()
-                if bullion:
-                    deduct = min(bullion.weight_grams, gold_wt)
-                    bullion.weight_grams = bullion.weight_grams - deduct
-                    bullion.fine_weight_grams = max(Decimal("0"), bullion.fine_weight_grams - deduct)
-                    if bullion.weight_grams <= 0:
-                        bullion.status = "EXHAUSTED"
-                    bullion.save(update_fields=["weight_grams", "fine_weight_grams", "status", "updated_at"])
-                    StockMovement.objects.create(
-                        category="bullion", item_id=str(bullion.pk), sku_or_lot=bullion.batch_number,
-                        movement_type="FACTORY_ISSUE", weight_delta=-deduct,
-                        reference_number=instance.order_number, note=f"Issued to {karigar_name}",
-                    )
+                from inventory.services import issue_bullion
+                issue_bullion(
+                    gold_wt, reference_number=instance.order_number, note=f"Issued to {karigar_name}",
+                )
                 PartyLedgerEntry.objects.create(
                     voucher_no=make_code("KAR-ISS"),
                     party_id=int(karigar_id) if karigar_id.isdigit() else None,
@@ -133,27 +172,20 @@ class ERPOrdersView(ERPAPIView):
                     description=f"Gold issued for {instance.order_number}",
                 )
 
-            from inventory.models import DiamondLot, StockMovement as InvMovement
-            dia_ledger_posted = 0
-            for item in dia_items:
-                lot_id = str(item.get("lotId") or "")
-                cts = Decimal(str(round(max(0.0, float(item.get("carats") or 0)), 3)))
-                pcs = max(0, int(float(item.get("pieces") or 0)))
+            from inventory.services import issue_diamonds
+            # Diamonds come out of a named lot, like gold out of the vault: a
+            # shortage is refused (409) rather than silently ignored.
+            priced_items = [i for i in dia_items if isinstance(i, dict)
+                            and (_finite(i.get("carats") or 0) > 0 or _finite(i.get("pieces") or 0) > 0)]
+            if dia_cts > 0 and not priced_items:
+                raise StockRuleError("Choose the diamond lot for the diamonds being issued.")
+            for item in priced_items:
+                lot_id = str(item.get("lotId") or item.get("lotNumber") or "")
+                cts = Decimal(str(round(max(0.0, _finite(item.get("carats") or 0)), 3)))
+                pcs = max(0, int(_finite(item.get("pieces") or 0)))
                 shape = str(item.get("shape") or "").strip()
-                if cts <= 0 and pcs <= 0:
-                    continue
-                lot = DiamondLot.objects.active().filter(pk=int(lot_id)).first() if lot_id.isdigit() else None
-                if lot:
-                    lot.available_carats = max(Decimal("0"), lot.available_carats - cts)
-                    lot.available_pieces = max(0, lot.available_pieces - pcs)
-                    if lot.available_carats <= 0:
-                        lot.status = "EXHAUSTED"
-                    lot.save(update_fields=["available_carats", "available_pieces", "status", "updated_at"])
-                    InvMovement.objects.create(
-                        category="diamonds", item_id=str(lot.pk), sku_or_lot=lot.lot_number,
-                        movement_type="FACTORY_ISSUE", carats_delta=-cts,
-                        reference_number=instance.order_number, note=f"Issued to {karigar_name}",
-                    )
+                lot = issue_diamonds(lot_id, cts, pcs, reference_number=instance.order_number,
+                                     note=f"Issued to {karigar_name}")
                 lot_extra = (lot.extra or {}) if lot else {}
                 dia_type = str(item.get("diamondType") or (lot.classification if lot else "") or lot_extra.get("diamondType") or "Diamond")
                 resolved_shape = shape or (lot.shape if lot else "") or "Round"
@@ -180,29 +212,13 @@ class ERPOrdersView(ERPAPIView):
                         "lotNumber": lot_num,
                     },
                 )
-                dia_ledger_posted += 1
-            if dia_ledger_posted == 0 and dia_cts > 0:
-                PartyLedgerEntry.objects.create(
-                    voucher_no=make_code("KAR-DIA"),
-                    party_id=int(karigar_id) if karigar_id.isdigit() else None,
-                    party_name=karigar_name,
-                    party_type="KARIGAR",
-                    entry_date=date.today().isoformat(),
-                    category="DIAMOND_ISSUE",
-                    transaction_type="DEBIT",
-                    diamond_carats=Decimal(str(round(dia_cts, 3))),
-                    diamond_pieces=dia_pcs,
-                    order_id=str(instance.pk),
-                    design_number=instance.design_number,
-                    description=f"Issued {dia_cts:.3f} ct ({dia_pcs}p) diamonds for {instance.order_number}",
-                )
 
-            cash_adv = Decimal(str(float(body.get("advanceCashPaid") or 0)))
+            cash_adv = Decimal(str(_finite(body.get("advanceCashPaid") or 0)))
             is_bhav_cut = bool(body.get("isBhavCut"))
-            bhav_rate = Decimal(str(float(body.get("bhavRatePerGram") or 0)))
-            bhav_grams = Decimal(str(float(body.get("bhavGoldGrams") or 0)))
+            bhav_rate = Decimal(str(_finite(body.get("bhavRatePerGram") or 0)))
+            bhav_grams = Decimal(str(_finite(body.get("bhavGoldGrams") or 0)))
             if is_bhav_cut and bhav_grams <= 0 and cash_adv > 0 and bhav_rate > 0:
-                bhav_grams = Decimal(str(round(float(cash_adv) / float(bhav_rate), 3)))
+                bhav_grams = Decimal(str(round(_finite(cash_adv) / _finite(bhav_rate), 3)))
             if cash_adv > 0 or (is_bhav_cut and bhav_grams > 0):
                 PartyLedgerEntry.objects.create(
                     voucher_no=make_code("KAR-BHV" if is_bhav_cut else "KAR-ADV"),
@@ -247,17 +263,46 @@ class ERPOrdersView(ERPAPIView):
         elif action == "receive-factory":
             instance.status = "FACTORY_RECEIVED"
             prev_factory = dict(workflow.get("factoryData") or workflow.get("factoryIssue") or {})
-            issued_wt = max(0.0, float(prev_factory.get("issuedGoldWeight") or 0))
-            ret_wt = max(0.0, float(body.get("returnedGoldWeight") or 0))
-            scrap_wt = max(0.0, float(body.get("returnedScrapWeight") or 0))
-            ret_dia_cts = max(0.0, float(body.get("returnedDiamondCarats") or body.get("diamondCarats") or 0))
-            ret_dia_pcs = max(0, int(float(body.get("returnedDiamondPieces") or body.get("diamondPieces") or 0)))
-            loss_wt = max(0.0, round(issued_wt - ret_wt - scrap_wt, 3))
-            workflow["factoryData"] = {**prev_factory, **body, "lossGrams": loss_wt, "receivedAt": now_ts}
+            issued_wt = max(0.0, _finite(prev_factory.get("issuedGoldWeight") or 0))
+            ret_wt = max(0.0, _finite(body.get("returnedGoldWeight") or 0))
+            scrap_wt = max(0.0, _finite(body.get("returnedScrapWeight") or 0))
+            ret_dia_cts = max(0.0, _finite(body.get("returnedDiamondCarats") or body.get("diamondCarats") or 0))
+            ret_dia_pcs = max(0, int(_finite(body.get("returnedDiamondPieces") or body.get("diamondPieces") or 0)))
+            # Material handed back unused goes back into stock: clean gold as a
+            # usable batch, dust/scrap as a separate batch pending refining,
+            # loose diamonds into the lot they came from.
+            unused_wt = max(0.0, _finite(body.get("unusedGoldWeight") or 0))
+            unused_dia = [i for i in (body.get("unusedDiamonds") or []) if isinstance(i, dict)]
+            if ret_wt + scrap_wt + unused_wt > issued_wt * 1.1 + 0.001 and issued_wt > 0:
+                raise StockRuleError("Finished, scrap and unused gold together exceed the gold issued.")
+            loss_wt = max(0.0, round(issued_wt - ret_wt - scrap_wt - unused_wt, 3))
             karigar_name = prev_factory.get("karigarName") or "Workshop Karigar"
             karigar_id = str(prev_factory.get("karigarId") or "")
-            labour = float(body.get("goldMakingCharges") or 0) + float(body.get("diamondSettingCharges") or 0) + float(body.get("hallmarkFee") or 0)
-            if ret_wt > 0 or scrap_wt > 0 or ret_dia_cts > 0 or ret_dia_pcs > 0 or labour > 0:
+            from inventory.services import receive_bullion, return_diamonds
+            source = f"{karigar_name} ({instance.order_number})"
+            scrap_batch = receive_bullion(scrap_wt, scrap=True, source=source, reference_number=instance.order_number,
+                                          note=f"Scrap from {karigar_name}")
+            unused_batch = receive_bullion(unused_wt, scrap=False, source=source,
+                                           reference_number=instance.order_number,
+                                           note=f"Unused gold returned by {karigar_name}")
+            unused_dia_cts = Decimal("0")
+            unused_dia_pcs = 0
+            for item in unused_dia:
+                cts = Decimal(str(round(max(0.0, _finite(item.get("carats") or 0)), 3)))
+                pcs = max(0, int(_finite(item.get("pieces") or 0)))
+                if return_diamonds(item.get("lotId") or item.get("lotNumber"), cts, pcs,
+                                   reference_number=instance.order_number,
+                                   note=f"Unused diamonds returned by {karigar_name}"):
+                    unused_dia_cts += cts
+                    unused_dia_pcs += pcs
+            workflow["factoryData"] = {
+                **prev_factory, **body, "lossGrams": loss_wt, "receivedAt": now_ts,
+                "scrapBatch": scrap_batch.batch_number if scrap_batch else "",
+                "unusedGoldBatch": unused_batch.batch_number if unused_batch else "",
+                "unusedDiamondCarats": float(unused_dia_cts),
+            }
+            labour = _finite(body.get("goldMakingCharges") or 0) + _finite(body.get("diamondSettingCharges") or 0) + _finite(body.get("hallmarkFee") or 0)
+            if ret_wt > 0 or scrap_wt > 0 or unused_wt > 0 or ret_dia_cts > 0 or unused_dia_cts > 0 or labour > 0:
                 PartyLedgerEntry.objects.create(
                     voucher_no=make_code("KAR-RET"),
                     party_id=int(karigar_id) if karigar_id.isdigit() else None,
@@ -266,15 +311,17 @@ class ERPOrdersView(ERPAPIView):
                     entry_date=date.today().isoformat(),
                     category="GOLD_RETURN",
                     transaction_type="CREDIT",
-                    gold_weight_grams=Decimal(str(round(ret_wt + scrap_wt, 3))),
+                    gold_weight_grams=Decimal(str(round(ret_wt + scrap_wt + unused_wt, 3))),
                     finished_weight_grams=Decimal(str(round(ret_wt, 3))),
                     scrap_weight_grams=Decimal(str(round(scrap_wt, 3))),
                     gold_loss_grams=Decimal(str(loss_wt)),
-                    diamond_carats=Decimal(str(round(ret_dia_cts, 3))),
-                    diamond_pieces=ret_dia_pcs,
+                    diamond_carats=Decimal(str(round(ret_dia_cts, 3))) + unused_dia_cts,
+                    diamond_pieces=ret_dia_pcs + unused_dia_pcs,
+                    extra={"unusedGoldGrams": unused_wt, "unusedDiamondCarats": float(unused_dia_cts),
+                           "diamondsSetCarats": round(ret_dia_cts, 3)},
                     amount=Decimal(str(round(labour, 2))),
-                    making_amount=Decimal(str(round(float(body.get("goldMakingCharges") or 0), 2))),
-                    setting_amount=Decimal(str(round(float(body.get("diamondSettingCharges") or 0), 2))),
+                    making_amount=Decimal(str(round(_finite(body.get("goldMakingCharges") or 0), 2))),
+                    setting_amount=Decimal(str(round(_finite(body.get("diamondSettingCharges") or 0), 2))),
                     order_id=str(instance.pk),
                     design_number=instance.design_number,
                     description=f"Factory receipt & QC for {instance.order_number}",
@@ -298,20 +345,25 @@ class ERPOrdersView(ERPAPIView):
             from inventory.models import JewelleryStock, StockMovement
             factory_data = dict(workflow.get("factoryData") or {})
             meta_specs = dict((instance.metadata or {}).get("specs") or {})
+            from inventory.services import material_sources
+            # Which gold batches and diamond lots this piece was made from.
+            materials = material_sources(instance.order_number,
+                                         diamonds_set_carats=factory_data.get("diamondCarats"))
             stock = JewelleryStock.objects.create(
                 sku=body.get("sku") or make_code("KW"),
                 tag_number=body.get("tagNumber") or make_code("TAG"),
                 title=instance.title or "Bespoke Jewellery",
                 category=meta_specs.get("category") or (instance.metadata or {}).get("category") or "Rings",
                 gold_purity=factory_data.get("purity") or instance.purity or "18K",
-                gross_weight_grams=Decimal(str(float(factory_data.get("returnedGrossWeight") or meta_specs.get("grossWeightGrams") or 0))),
-                net_weight_grams=Decimal(str(float(factory_data.get("returnedGoldWeight") or meta_specs.get("netWeightGrams") or 0))),
-                diamond_carats=Decimal(str(float(factory_data.get("diamondCarats") or meta_specs.get("diamondCarats") or 0))),
-                cost_price=instance.cost_amount,
-                selling_price=Decimal(str(float(body.get("valuation") or instance.total_amount or 0))),
+                gross_weight_grams=Decimal(str(_finite(factory_data.get("returnedGrossWeight") or meta_specs.get("grossWeightGrams") or 0))),
+                net_weight_grams=Decimal(str(_finite(factory_data.get("returnedGoldWeight") or meta_specs.get("netWeightGrams") or 0))),
+                diamond_carats=Decimal(str(_finite(factory_data.get("diamondCarats") or meta_specs.get("diamondCarats") or 0))),
+                cost_price=instance.cost_amount or Decimal(str(materials["materialCost"])),
+                selling_price=Decimal(str(_finite(body.get("valuation") or instance.total_amount or 0))),
                 hallmark_number=body.get("hallmarkNumber") or "",
                 location=body.get("location") or "Showroom Safe Box A",
                 status="IN_STOCK",
+                extra={"materialSources": materials, "orderNumber": instance.order_number},
             )
             StockMovement.objects.create(
                 category="jewellery", item_id=str(stock.pk), sku_or_lot=stock.sku,
@@ -333,15 +385,16 @@ class ERPOrdersView(ERPAPIView):
         elif action == "generate-invoice":
             from billing.models import TaxInvoice
             from billing.serializers import TaxInvoiceSerializer
+            from core.services.sequences import next_invoice_number
             from core.services.settings import get_settings_data
 
             settings_tax = (get_settings_data().get("tax") or {})
-            gst_rate = float(settings_tax.get("gstRate") or 3.0)
+            gst_rate = _finite(settings_tax.get("gstRate") or 3.0)
             hsn_code = settings_tax.get("hsnCode") or "7113"
             meta = dict(instance.metadata or {})
             cust_meta = dict(meta.get("customer") or {})
-            total_val = float(instance.total_amount or (meta.get("financials") or {}).get("totalAmount") or 0)
-            paid_amt = float(instance.paid_amount or (meta.get("financials") or {}).get("advancePaid") or 0)
+            total_val = _finite(instance.total_amount or (meta.get("financials") or {}).get("totalAmount") or 0)
+            paid_amt = _finite(instance.paid_amount or (meta.get("financials") or {}).get("advancePaid") or 0)
             taxable = round(total_val / (1 + gst_rate / 100.0), 2) if total_val > 0 else 0.0
             gst_amt = round(total_val - taxable, 2)
             cgst_amt = round(gst_amt / 2.0, 2)
@@ -360,7 +413,7 @@ class ERPOrdersView(ERPAPIView):
             }
 
             invoice = TaxInvoice.objects.create(
-                invoice_number=make_code("INV-KW"),
+                invoice_number=next_invoice_number(),
                 invoice_date=date.today().isoformat(),
                 status=pay_status,
                 payment_status=pay_status,
@@ -396,9 +449,11 @@ class ERPOrdersView(ERPAPIView):
             inv_data = TaxInvoiceSerializer(invoice).data
             return self.respond(order_payload(instance), "Tax invoice generated.", invoice=inv_data)
         elif action == "collect-payment":
-            amount = float(body.get("amount", 0) or 0)
+            amount = _finite(body.get("amount", 0) or 0)
             if amount <= 0:
                 return self.error("Payment amount must be greater than zero.")
+            if _finite(instance.total_amount) > 0 and amount > _finite(instance.balance_due) + 0.005:
+                return self.error(f"Payment exceeds the balance due (₹{_finite(instance.balance_due):,.2f}).")
             mode = body.get("paymentMode") or body.get("mode", "Cash")
             payments = list(instance.payments or [])
             payments.append({
@@ -409,8 +464,8 @@ class ERPOrdersView(ERPAPIView):
                 "reference": body.get("reference"),
             })
             instance.payments = payments
-            instance.paid_amount = Decimal(str(float(instance.paid_amount) + amount))
-            instance.balance_due = Decimal(str(max(0.0, float(instance.total_amount) - float(instance.paid_amount) - float(instance.old_gold_adjustment))))
+            instance.paid_amount = Decimal(str(_finite(instance.paid_amount) + amount))
+            instance.balance_due = Decimal(str(max(0.0, _finite(instance.total_amount) - _finite(instance.paid_amount) - _finite(instance.old_gold_adjustment))))
             PartyLedgerEntry.objects.create(
                 voucher_no=make_code("LED"),
                 entry_date=date.today().isoformat(),
@@ -439,9 +494,10 @@ class UploadImageView(ERPAPIView):
             return self.error("Image file is required.")
         if image.size > 8 * 1024 * 1024:
             return self.error("Image must be 8 MB or smaller.")
-        from django.core.files.storage import default_storage
-        saved = default_storage.save("erp/orders/images/" + image.name.replace(" ", "-"), image)
-        url = default_storage.url(saved)
+        from core.uploads import IMAGE, detect_extension, save_upload
+        if detect_extension(image, {IMAGE}) is None:
+            return self.error("Upload a JPEG, PNG, WebP or GIF image.")
+        url = save_upload(image, "erp/orders/images", {IMAGE}, field="image")
         return Response({"success": True, "imageUrl": url, "data": {"url": url}})
 
 

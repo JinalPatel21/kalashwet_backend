@@ -1,5 +1,7 @@
 import json
+from pathlib import Path
 
+from django.conf import settings as django_settings
 from django.core import serializers as django_serializers
 from django.db import transaction
 
@@ -296,6 +298,20 @@ def audit_summary():
     }
 
 
+def write_backup_file(snapshot):
+    """Write a backup snapshot to the private BACKUP_ROOT directory.
+
+    Never write backups under MEDIA_ROOT: media is served publicly, and a
+    backup holds every customer, invoice and ledger row.
+    """
+    backup_dir = Path(django_settings.BACKUP_ROOT)
+    backup_dir.mkdir(parents=True, exist_ok=True)
+    stamp = snapshot["exportedAt"][:19].replace(":", "").replace("-", "")
+    target = backup_dir / f"kalashwet-erp-auto-{stamp}.json"
+    target.write_text(json.dumps(snapshot, default=str), encoding="utf-8")
+    return target
+
+
 def _serialize_snapshot_data():
     return {
         key: json.loads(django_serializers.serialize("json", model.objects.all()))
@@ -324,6 +340,11 @@ def restore_backup_payload(payload):
     data = _unwrap_backup_data(payload)
     if data is None:
         raise ValueError("Invalid backup payload: missing 'data' mapping.")
+    # Restore wipes every backed-up table first, so a partial payload would
+    # silently erase whatever it leaves out. Require a complete backup.
+    missing = [key for key, _ in BACKUP_MODELS if not isinstance(data.get(key), list)]
+    if missing:
+        raise ValueError(f"Incomplete backup payload; missing sections: {', '.join(missing)}.")
 
     # Save pre-restore safety snapshot before modifying rows
     SystemBackupSnapshot.objects.create(
@@ -407,8 +428,6 @@ def close_financial_year(payload):
 
 
 def configure_backup_schedule(payload):
-    from pathlib import Path
-    from django.conf import settings as django_settings
     from core.services.settings import get_settings_record
 
     data = dict(payload or {})
@@ -432,12 +451,7 @@ def configure_backup_schedule(payload):
 
     saved_file = ""
     if data.get("runNow"):
-        snap = export_backup_payload(kind="scheduled")
-        backup_dir = Path(django_settings.MEDIA_ROOT) / "backups"
-        backup_dir.mkdir(parents=True, exist_ok=True)
-        target = backup_dir / f"kalashwet-erp-auto-{snap['exportedAt'][:10]}.json"
-        target.write_text(json.dumps(snap, default=str), encoding="utf-8")
-        saved_file = str(target.name)
+        saved_file = write_backup_file(export_backup_payload(kind="scheduled")).name
 
     record = get_settings_record()
     cfg = dict(record.data or {})

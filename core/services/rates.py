@@ -57,6 +57,41 @@ def serialize_rates(record):
     return data
 
 
+# ERP rate field -> storefront pricing.MetalRate purity. Gold only: the ERP's
+# silver figure is fine silver, while the storefront prices S925/PT950 on
+# their own rates, so those stay managed in the store admin.
+STOREFRONT_GOLD_PURITIES = {
+    "24K": "gold_24k",
+    "22K": "gold_22k",
+    "18K": "gold_18k",
+    "14K": "gold_14k",
+    "10K": "gold_10k",
+}
+
+
+def sync_storefront_rates(record=None):
+    """Copy the ERP's gold rates onto the storefront price table.
+
+    The ERP (LiveMetalRate) is the authoritative rate; the website prices
+    every product from pricing.MetalRate. Without this they drift apart and
+    a rate update in the ERP never reaches online prices.
+    """
+    from pricing.models import MetalRate
+
+    record = record or get_rates_record()
+    rates = {purity: getattr(record, field) for purity, field in STOREFRONT_GOLD_PURITIES.items()}
+    nine = number((record.extra_rates or {}).get("gold9k"))
+    if nine:
+        rates["9K"] = Decimal(str(nine))
+    synced = {}
+    for purity, value in rates.items():
+        value = Decimal(str(value or 0))
+        if value > 0:
+            MetalRate.objects.update_or_create(purity=purity, defaults={"rate_per_gram": value})
+            synced[purity] = float(value)
+    return synced
+
+
 def get_rates_dict():
     return serialize_rates(get_rates_record())
 
@@ -124,6 +159,7 @@ def update_manual_rates(body):
             setattr(record, field_name, Decimal(str(value)))
     record.source = "manual"
     record.save()
+    sync_storefront_rates(record)
     with _live_cache_lock:
         _live_cache["payload"] = None
     return serialize_rates(record)
@@ -251,6 +287,7 @@ def fetch_live_rates():
         response.raise_for_status()
         parsed = parse_broadcast_feed(response.text)
         saved = save_live_rates(parsed)
+        sync_storefront_rates()
         payload = {"success": True, "data": saved, "source": "moonstar-broadcast", "lastUpdated": saved["lastUpdated"]}
         _live_cache.update(payload=payload, fetched_at=datetime.now(timezone.utc).timestamp())
         return payload

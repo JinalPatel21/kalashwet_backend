@@ -16,6 +16,7 @@ from karigar.models import PartyAccount, PartyLedgerEntry, UpadEntry
 from karigar.services.parties import balance_for_party
 from orders.models import JobCard, ManufacturingOrder
 from orders.utils import order_payload
+from accounting.services.loans import LOAN_PRINCIPAL_CATEGORY
 
 
 def _parse_range(params):
@@ -242,6 +243,8 @@ def build_profit_loss(query=None):
     for e in expenses:
         if not _in_range(e.expense_date, start_date, end_date):
             continue
+        if e.category == LOAN_PRINCIPAL_CATEGORY:
+            continue  # repaying a loan is not a cost
         amt = float(e.amount or 0)
         operating_expenses += amt
         cat = e.category or "General"
@@ -505,5 +508,5 @@ def build_dashboard_summary():
         "rates": rates,
         "profitLoss": build_profit_loss(),
         "loanOutstanding": round(sum(float(l.outstanding_principal) for l in loans if l.status == "ACTIVE"), 2),
-        "totalExpenses": round(sum(float(e.amount) for e in expenses), 2),
+        "totalExpenses": round(sum(float(e.amount) for e in expenses if e.category != LOAN_PRINCIPAL_CATEGORY), 2),
     }

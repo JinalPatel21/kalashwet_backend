@@ -66,3 +66,16 @@ class SystemBackupSnapshot(TimeStampedModel):
 
     def __str__(self):
         return f"Backup ({self.kind}) @ {self.created_at}"
+
+
+class DocumentSequence(TimeStampedModel):
+    """Gap-free counter per key (e.g. an invoice prefix or an order-number day).
+
+    Rows are locked with SELECT ... FOR UPDATE while a number is issued, so two
+    concurrent requests can never receive the same value.
+    """
+    key = models.CharField(max_length=120, unique=True)
+    last_value = models.PositiveBigIntegerField(default=0)
+
+    def __str__(self):
+        return f"{self.key}: {self.last_value}"

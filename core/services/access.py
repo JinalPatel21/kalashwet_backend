@@ -25,6 +25,7 @@ MODULES = [
     ("NOTIFICATIONS", "Client notifications"),
     ("SYSTEM_AUDIT", "System audit & backup"),
     ("SECURITY", "Security & access control"),
+    ("STOREFRONT", "Online store admin"),
 ]
 
 ROLE_LEVELS = [
@@ -99,17 +100,28 @@ def save_access_control(roles, assignments, actor_rank, is_superuser):
             role_map[created.key] = created
 
     if not is_superuser:
+        # Assignments to roles at or above the actor's rank (including the
+        # actor's own) are kept as-is and cannot be overwritten from here.
+        locked_emails = set(
+            ERPRoleAssignment.objects.filter(role__key__in=protected_keys).values_list("email", flat=True)
+        )
         ERPRoleAssignment.objects.exclude(role__key__in=protected_keys).delete()
     else:
+        locked_emails = set()
         ERPRoleAssignment.objects.all().delete()
 
     for email, role_key in assignments.items():
-        clean_email = email.lower().strip()
-        if clean_email and role_key in role_map:
-            ERPRoleAssignment.objects.update_or_create(
-                email=clean_email,
-                defaults={"role": role_map[role_key]},
-            )
+        clean_email = str(email or "").lower().strip()
+        if not clean_email or role_key not in role_map:
+            continue
+        if not is_superuser and (role_key in protected_keys or clean_email in locked_emails):
+            # A non-superuser may only grant roles ranked below their own,
+            # and may not re-assign anyone who holds such a role.
+            continue
+        ERPRoleAssignment.objects.update_or_create(
+            email=clean_email,
+            defaults={"role": role_map[role_key]},
+        )
 
     return get_access_control_payload()
 

@@ -1,5 +1,6 @@
 from rest_framework import generics
-from rest_framework.permissions import AllowAny, IsAdminUser
+from rest_framework.permissions import AllowAny
+from core.permissions import HasERPModuleAccess
 from rest_framework.response import Response
 from rest_framework.views import APIView
 from decimal import Decimal, InvalidOperation
@@ -25,10 +26,11 @@ class MetalRateListView(generics.ListAPIView):
 
 
 class StoreShippingSettingsView(generics.GenericAPIView):
+    erp_permission_key = 'STOREFRONT'
     serializer_class = StoreShippingSettingsSerializer
 
     def get_permissions(self):
-        return [AllowAny()] if self.request.method == 'GET' else [IsAdminUser()]
+        return [AllowAny()] if self.request.method == 'GET' else [HasERPModuleAccess()]
 
     def get_object(self):
         settings, _ = StoreShippingSettings.objects.get_or_create(key='default')

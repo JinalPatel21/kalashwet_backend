@@ -3,6 +3,7 @@ from inventory.models import BullionStock, DiamondLot, JewelleryStock
 from operations.models import PurchaseReceipt
 from accounting.models import Expense, OldGoldVoucher
 from reports.services.profit_loss import build_profit_loss
+from accounting.services.loans import LOAN_PRINCIPAL_CATEGORY
 
 
 def _inv_month(inv):
@@ -31,7 +32,7 @@ def ca_overview(query=None):
     total_taxable = sum(float(i.taxable_amount) for i in invoices)
     output_gst = sum(float(i.gst_amount) for i in invoices)
     total_purchases = sum(float(p.total_amount) for p in purchases)
-    total_expenses = sum(float(e.amount) for e in expenses)
+    total_expenses = sum(float(e.amount) for e in expenses if e.category != LOAN_PRINCIPAL_CATEGORY)
     total_old_gold = sum(float(v.total_valuation_amount) for v in old_gold)
 
     b2b_count = sum(1 for i in invoices if (i.customer_gstin or "").strip())

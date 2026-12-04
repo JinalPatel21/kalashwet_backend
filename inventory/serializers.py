@@ -119,6 +119,8 @@ class DiamondLotSerializer(_ExtraMixin, serializers.ModelSerializer):
     pieces = serializers.IntegerField(source="total_pieces", required=False)
     availablePieces = serializers.IntegerField(source="available_pieces", required=False)
     ratePerCarat = serializers.DecimalField(source="rate_per_carat", max_digits=14, decimal_places=2, required=False)
+    supplierName = serializers.CharField(source="supplier_name", required=False, allow_blank=True)
+    voucherNumber = serializers.CharField(source="voucher_number", required=False, allow_blank=True)
     pendingTransferId = serializers.CharField(source="pending_transfer_id", required=False, allow_blank=True)
     createdAt = serializers.DateTimeField(source="created_at", read_only=True)
 
@@ -127,8 +129,8 @@ class DiamondLotSerializer(_ExtraMixin, serializers.ModelSerializer):
         fields = [
             "id", "lotNumber", "barcode", "classification", "shape", "color",
             "clarity", "sieveSize", "totalCarats", "availableCarats",
-            "pieces", "availablePieces", "ratePerCarat", "location",
-            "status", "pendingTransferId", "createdAt",
+            "pieces", "availablePieces", "ratePerCarat", "supplierName", "voucherNumber",
+            "location", "status", "pendingTransferId", "createdAt",
         ]
 
     def to_internal_value(self, data):

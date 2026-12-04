@@ -1,3 +1,4 @@
+from django.db.models import Case, IntegerField, When
 import re
 from decimal import Decimal, InvalidOperation
 from rest_framework import generics, pagination, status
@@ -44,12 +45,12 @@ class HomeView(APIView):
             for cut in DiamondCut.objects.filter(show_on_home=True, is_active=True)
         ]
         collections = Collection.objects.all()[:8]
-        bestsellers = Product.objects.filter(is_active=True, badge='Bestseller').prefetch_related('variants', 'stones', 'gallery')[:8]
+        bestsellers = Product.objects.filter(is_active=True, badge='Bestseller').select_related('category').prefetch_related('variants', 'stones', 'gallery')[:8]
         if not bestsellers.exists():
-            bestsellers = Product.objects.filter(is_active=True).prefetch_related('variants', 'stones', 'gallery')[:8]
-        new_arrivals = Product.objects.filter(is_active=True).order_by('-created_at').prefetch_related('variants', 'stones', 'gallery')[:8]
+            bestsellers = Product.objects.filter(is_active=True).select_related('category').prefetch_related('variants', 'stones', 'gallery')[:8]
+        new_arrivals = Product.objects.filter(is_active=True).order_by('-created_at').select_related('category').prefetch_related('variants', 'stones', 'gallery')[:8]
         featured_products = []
-        for item in FeaturedProduct.objects.filter(is_active=True, product__is_active=True).select_related('product').prefetch_related('product__variants', 'product__stones', 'product__gallery')[:8]:
+        for item in FeaturedProduct.objects.filter(is_active=True, product__is_active=True).select_related('product__category').prefetch_related('product__variants', 'product__stones', 'product__gallery')[:8]:
             product_data = ProductSummarySerializer(item.product, context={'request': request}).data
             product_data['images'] = [request.build_absolute_uri(item.image.url)]
             featured_products.append(product_data)
@@ -155,6 +156,17 @@ class CollectionListView(generics.ListAPIView):
     pagination_class = None
 
 
+def _display_price(product):
+    """The price a listing shows: the cheapest in-stock variant (any variant if none are in stock)."""
+    cached = getattr(product, '_display_price', None)
+    if cached is None:
+        variants = list(product.variants.all())
+        available = [variant for variant in variants if variant.in_stock] or variants
+        cached = min((compute_variant_price(variant)[0] for variant in available), default=0)
+        product._display_price = cached
+    return cached
+
+
 class ProductListView(generics.ListAPIView):
     permission_classes = [AllowAny]
     serializer_class = ProductSummarySerializer
@@ -212,23 +224,24 @@ class ProductListView(generics.ListAPIView):
             except InvalidOperation:
                 raise ValidationError({'price': 'Enter a valid non-negative price.'})
 
-            matching_ids = []
-            for product in qs.prefetch_related('stones'):
-                variants = list(product.variants.all())
-                available = [variant for variant in variants if variant.in_stock] or variants
-                price = min((compute_variant_price(variant)[0] for variant in available), default=0)
-                if (min_price is None or price >= min_price) and (max_price is None or price <= max_price):
-                    matching_ids.append(product.pk)
-            qs = Product.objects.filter(pk__in=matching_ids)
+            matching_ids = [
+                product.pk for product in qs
+                if (min_price is None or _display_price(product) >= min_price)
+                and (max_price is None or _display_price(product) <= max_price)
+            ]
+            qs = qs.filter(pk__in=matching_ids)
 
-        # Ordering
+        # Ordering. Prices aren't stored (they follow live metal rates), so a
+        # price sort ranks products by the same displayed price in Python.
         ordering = params.get('ordering', '-created_at')
-        if ordering == '-created_at':
-            qs = qs.order_by('-created_at')
-        elif ordering == '-popularity':
-            qs = qs.order_by('-review_count', '-rating')
-
-        return qs
+        if ordering in ('price', '-price'):
+            ranked = sorted(qs, key=_display_price, reverse=ordering == '-price')
+            position = Case(*(When(pk=product.pk, then=index) for index, product in enumerate(ranked)),
+                            output_field=IntegerField())
+            return qs.order_by(position, 'pk') if ranked else qs.order_by('pk')
+        if ordering == '-popularity':
+            return qs.order_by('-review_count', '-rating', '-created_at')
+        return qs.order_by('-created_at')
 
 
 class ProductDetailView(generics.RetrieveAPIView):

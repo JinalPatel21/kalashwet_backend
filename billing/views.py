@@ -152,10 +152,11 @@ class StorefrontToInvoiceView(ERPAPIView):
 
     def post(self, request, pk):
         from orders.models import Order
-        from core.base import make_code
         order = Order.objects.filter(pk=int(pk)).first() if str(pk).isdigit() else Order.objects.filter(number=str(pk)).first()
         if not order:
             return self.error("Storefront order not found.", 404)
+        if order.status == Order.Status.CANCELLED:
+            return self.error("A cancelled storefront order cannot be invoiced.", 409)
         existing = TaxInvoice.objects.active().filter(order_number=order.number).first()
         if existing:
             return self.respond(TaxInvoiceSerializer(existing).data, f"Invoice {existing.invoice_number} already exists.")
@@ -172,16 +173,21 @@ class StorefrontToInvoiceView(ERPAPIView):
             }
             for it in (order.items or [])
         ]
-        is_paid = str(order.payment_method).lower() != "cod" or order.status == "delivered"
+        method = str(order.payment_method).lower()
+        # Paid only when money was actually received: a verified online
+        # payment, or cash collected on delivery. Manual/draft orders and
+        # unverified online orders are invoiced as unpaid.
+        is_paid = (method == "razorpay" and bool(order.razorpay_payment_id)) or (
+            method == "cod" and order.status == Order.Status.DELIVERED
+        )
         payload = {
-            "invoiceNumber": make_code("INV-WEB"),
             "orderNumber": order.number,
             "customerName": addr.get("full_name") or addr.get("name") or (order.user.name if order.user else "Online Client"),
             "customerPhone": addr.get("phone") or (order.user.phone if order.user else ""),
             "totalAmount": float(order.total or 0),
             "subtotal": float(order.subtotal or order.total or 0),
             "advancePaid": float(order.total or 0) if is_paid else 0,
-            "paymentMode": "Razorpay Online" if str(order.payment_method).lower() == "razorpay" else "COD",
+            "paymentMode": {"razorpay": "Razorpay Online", "cod": "COD"}.get(method, "Manual"),
             "items": inv_items,
             "customer": {
                 "name": addr.get("full_name") or addr.get("name") or "Online Client",

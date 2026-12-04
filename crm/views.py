@@ -344,18 +344,25 @@ class StaffPayrollPayView(ERPAPIView):
         return self.respond(paid, "Salary paid and posted to Operating Expenses.")
 
 
+def _phone_digits(value):
+    digits = "".join(ch for ch in str(value or "") if ch.isdigit())
+    return digits[-10:]
+
+
 class PublicSchemePassbookView(ERPAPIView):
+    """Public passbook lookup. Both the enrollment number and the customer's
+    full registered mobile number must match; a mismatch and an unknown
+    enrollment return the same 404 so neither can be probed separately."""
     permission_classes = [AllowAny]
+    throttle_scope = "public_lookup"
 
     def get(self, request):
         enrollment_no = (request.query_params.get("enrollmentNumber") or "").strip()
-        phone = (request.query_params.get("phone") or "").strip()
-        if not enrollment_no:
-            return self.error("Passbook enrollmentNumber is required.", status=400)
+        phone = _phone_digits(request.query_params.get("phone"))
+        if not enrollment_no or len(phone) != 10:
+            return self.error("Enter the enrollment number and the registered 10-digit mobile number.", status=400)
         qs = SchemeEnrollment.objects.active().select_related("plan").prefetch_related("installments").filter(enrollment_number__iexact=enrollment_no)
         obj = qs.first()
-        if not obj:
-            return self.error("Scheme passbook not found.", status=404)
-        if phone and (obj.customer_phone or "").strip() and (obj.customer_phone or "").strip()[-4:] != phone[-4:]:
-            return self.error("Phone verification did not match this passbook.", status=403)
+        if not obj or _phone_digits(obj.customer_phone) != phone:
+            return self.error("No passbook matches this enrollment number and mobile number.", status=404)
         return self.respond(SchemeEnrollmentSerializer(obj).data)

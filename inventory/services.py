@@ -11,13 +11,19 @@ from inventory.serializers import InventoryCountSessionSerializer
 
 BAD_STATES = ["SOLD", "DELIVERED", "EXHAUSTED", "ON_APPROVAL", "AT_HALLMARKING"]
 
+# Scrap / dust returned by karigars is kept as its own bullion batch until it
+# has been refined, so it is never issued or counted as usable gold.
+SCRAP_STATUS = "SCRAP_PENDING_REFINING"
+REFINED_STATUS = "REFINED"
+NOT_USABLE_BULLION = BAD_STATES + [SCRAP_STATUS, REFINED_STATUS]
+
 
 def _available_jewellery():
     return JewelleryStock.objects.active().filter(pending_transfer_id="").exclude(status__in=BAD_STATES)
 
 
 def _available_bullion():
-    return BullionStock.objects.active().filter(pending_transfer_id="", weight_grams__gt=0.0001).exclude(status__in=BAD_STATES)
+    return BullionStock.objects.active().filter(pending_transfer_id="", weight_grams__gt=0.0001).exclude(status__in=NOT_USABLE_BULLION)
 
 
 def _available_diamonds():
@@ -197,6 +203,8 @@ def inventory_overview():
         "totalJewelleryGrossWt": round(gross, 3),
         "totalJewelleryNetWt": round(net, 3),
         "totalJewelleryDiamondCts": round(j_carats, 3),
+        "scrapGoldPendingRefiningGrams": round(float(
+            BullionStock.objects.active().filter(status=SCRAP_STATUS).aggregate(t=Sum("weight_grams"))["t"] or 0), 3),
         "totalJewelleryCostValuation": round(cost),
         "totalJewelleryTagValuation": round(tag_value),
         "totalBullionGrams": round(bullion_grams, 3),
@@ -211,9 +219,11 @@ def inventory_overview():
 
 def available_resources():
     from karigar.models import PartyLedgerEntry
-    bullion = BullionStock.objects.active().exclude(status="EXHAUSTED")
+    bullion = BullionStock.objects.active().exclude(status__in=["EXHAUSTED", SCRAP_STATUS, REFINED_STATUS])
     diamonds = DiamondLot.objects.active().exclude(status="EXHAUSTED")
     gold = float(bullion.aggregate(total=Sum("weight_grams"))["total"] or 0)
+    scrap = float(BullionStock.objects.active().filter(status=SCRAP_STATUS)
+                  .aggregate(total=Sum("weight_grams"))["total"] or 0)
     d_agg = diamonds.aggregate(cts=Sum("available_carats"), pcs=Sum("available_pieces"))
     carats = float(d_agg["cts"] or 0)
     pieces = int(d_agg["pcs"] or 0)
@@ -223,6 +233,7 @@ def available_resources():
     debits = float(cash_qs.filter(transaction_type="DEBIT").aggregate(total=Sum("amount"))["total"] or 0)
     return {
         "goldGrams": round(gold, 3),
+        "scrapGoldGrams": round(scrap, 3),
         "diamondCarats": round(carats, 3),
         "diamondPieces": pieces,
         "cashInDrawer": round(max(0.0, credits - debits), 2),
@@ -344,3 +355,349 @@ def assort_diamond_packets(payload):
         notes=data.get("notes") or "",
     )
     return StoneAssortmentLogSerializer(log).data
+
+
+class InsufficientStock(ValueError):
+    pass
+
+
+class StockRuleError(ValueError):
+    """A stock request that breaks a rule; the message is shown to staff."""
+
+
+def issue_bullion(grams, reference_number="", note="", movement_type="FACTORY_ISSUE"):
+    """Deduct `grams` of bullion across lots (oldest first) and log movements.
+
+    Must run inside a transaction. Fine weight is reduced in proportion to
+    each lot's purity rather than gram-for-gram, so 22K bullion keeps a
+    correct fine balance. Raises InsufficientStock (nothing is deducted) if
+    the lots together hold less than requested.
+    """
+    from decimal import Decimal
+
+    from inventory.models import BullionStock, StockMovement
+
+    grams = Decimal(str(grams))
+    if grams <= 0:
+        return []
+    lots = list(
+        BullionStock.objects.active().select_for_update()
+        .exclude(status__in=["EXHAUSTED", "SOLD", SCRAP_STATUS, REFINED_STATUS]).filter(weight_grams__gt=0)
+        .order_by("created_at", "pk")
+    )
+    available = sum((lot.weight_grams for lot in lots), Decimal("0"))
+    if grams > available:
+        raise InsufficientStock(f"Insufficient bullion stock: {grams:.3f} g requested, {available:.3f} g available.")
+
+    remaining = grams
+    movements = []
+    for lot in lots:
+        if remaining <= 0:
+            break
+        take = min(lot.weight_grams, remaining)
+        if lot.weight_grams > 0 and lot.fine_weight_grams:
+            fine_take = (lot.fine_weight_grams * take / lot.weight_grams).quantize(Decimal("0.001"))
+        else:
+            fine_take = Decimal("0")
+        lot.weight_grams -= take
+        lot.fine_weight_grams = max(Decimal("0"), lot.fine_weight_grams - fine_take)
+        if lot.weight_grams <= 0:
+            lot.weight_grams = Decimal("0")
+            lot.fine_weight_grams = Decimal("0")
+            lot.status = "EXHAUSTED"
+        lot.save(update_fields=["weight_grams", "fine_weight_grams", "status", "updated_at"])
+        movements.append(StockMovement.objects.create(
+            category="bullion", item_id=str(lot.pk), sku_or_lot=lot.batch_number,
+            movement_type=movement_type, weight_delta=-take,
+            reference_number=reference_number, note=note,
+        ))
+        remaining -= take
+    return movements
+
+
+# ---------------------------------------------------------------------------
+# Material returns, diamonds by lot, scrap refining and traceability.
+#
+# Every movement is written to StockMovement with the order number (factory
+# work) or job card number (karigar work) as its reference, so the gold
+# batches and diamond lots that went into a piece can be traced afterwards.
+# All of these must run inside a transaction.
+# ---------------------------------------------------------------------------
+from decimal import Decimal as _D  # noqa: E402
+
+GRAM = _D("0.001")
+GOLD_IN_TYPES = ("KARIGAR_RETURN", "SCRAP_RETURN")
+
+
+def _dec(value):
+    try:
+        number = _D(str(value if value not in (None, "") else 0))
+    except Exception:
+        return _D("0")
+    return number if number.is_finite() else _D("0")
+
+
+def _issued_bullion(reference_number):
+    """[(lot, grams)] issued under a reference, from the movement log."""
+    from inventory.models import StockMovement
+
+    if not reference_number:
+        return []
+    rows = StockMovement.objects.filter(category="bullion", reference_number=reference_number, weight_delta__lt=0)
+    lots = {str(l.pk): l for l in BullionStock.objects.filter(pk__in=[r.item_id for r in rows if r.item_id.isdigit()])}
+    return [(lots[r.item_id], -r.weight_delta) for r in rows if r.item_id in lots]
+
+
+def issued_gold_profile(reference_number):
+    """Weighted purity (%) and cost per gram of the gold issued under a reference."""
+    issued = _issued_bullion(reference_number)
+    grams = sum((g for _, g in issued), _D("0"))
+    if grams <= 0:
+        return None, _D("0")
+    purity = sum((lot.purity_percentage * g for lot, g in issued), _D("0")) / grams
+    cost = sum((_dec(lot.rate_per_gram) * g for lot, g in issued), _D("0")) / grams
+    return purity.quantize(_D("0.01")), cost.quantize(_D("0.01"))
+
+
+def receive_bullion(grams, *, scrap, source, reference_number="", note="", purity_percentage=None, rate_per_gram=None,
+                    fallback_purity=None):
+    """Put gold handed back by a karigar into the vault as a new batch.
+
+    Unused gold becomes a usable batch at the purity it was issued at. Scrap
+    becomes a SCRAP_PENDING_REFINING batch that issuing skips until it is
+    refined (see refine_scrap). Purity and cost default to those of the gold
+    issued under the same reference.
+    """
+    from core.base import make_code
+    from inventory.models import StockMovement
+
+    grams = _dec(grams).quantize(GRAM)
+    if grams <= 0:
+        return None
+    issued_purity, issued_cost = issued_gold_profile(reference_number)
+    if purity_percentage not in (None, ""):
+        purity = _dec(purity_percentage)
+    else:
+        purity = issued_purity or (_dec(fallback_purity) if fallback_purity else None) or _D("99.90")
+    rate = _dec(rate_per_gram) if rate_per_gram not in (None, "") else issued_cost
+    movement_type = "SCRAP_RETURN" if scrap else "KARIGAR_RETURN"
+    batch = BullionStock.objects.create(
+        batch_number=make_code("SCRAP" if scrap else "RET"),
+        metal_type="Scrap gold - pending refining" if scrap else f"Returned gold ({purity}%)",
+        purity_percentage=purity,
+        weight_grams=grams,
+        fine_weight_grams=(grams * purity / 100).quantize(GRAM),
+        rate_per_gram=rate,
+        total_purchase_cost=(rate * grams).quantize(_D("0.01")),
+        entry_type=movement_type,
+        supplier_name=source or "",
+        voucher_number=reference_number or "",
+        location="Scrap Box" if scrap else "Main Safe Vault",
+        status=SCRAP_STATUS if scrap else "IN_STOCK",
+        extra={"returnedFrom": source or "", "reference": reference_number or ""},
+    )
+    StockMovement.objects.create(
+        category="bullion", item_id=str(batch.pk), sku_or_lot=batch.batch_number,
+        movement_type=movement_type, weight_delta=grams,
+        reference_number=reference_number or "", note=note or f"Returned by {source}",
+    )
+    return batch
+
+
+def refine_scrap(batch_id, refined_grams, refined_purity, note=""):
+    """Close a scrap batch and add the refined gold as a usable batch.
+
+    The difference in fine gold is the refining loss, recorded on both.
+    """
+    from core.base import make_code
+    from inventory.models import StockMovement
+
+    scrap = (BullionStock.objects.active().select_for_update()
+             .filter(pk=int(batch_id) if str(batch_id).isdigit() else -1, status=SCRAP_STATUS).first())
+    if scrap is None:
+        raise StockRuleError("Scrap batch not found or already refined.")
+    refined_grams = _dec(refined_grams).quantize(GRAM)
+    refined_purity = _dec(refined_purity)
+    if refined_grams <= 0 or not (0 < refined_purity <= 100):
+        raise StockRuleError("Enter the refined weight and a purity between 0 and 100%.")
+    refined_fine = (refined_grams * refined_purity / 100).quantize(GRAM)
+    if refined_fine > scrap.fine_weight_grams + GRAM:
+        raise StockRuleError("Refined fine gold can't exceed the fine gold in the scrap.")
+    loss = (scrap.fine_weight_grams - refined_fine).quantize(GRAM)
+    rate = (_dec(scrap.total_purchase_cost) / refined_grams).quantize(_D("0.01")) if refined_grams else _D("0")
+    refined = BullionStock.objects.create(
+        batch_number=make_code("REF"),
+        metal_type=f"Refined gold ({refined_purity}%)",
+        purity_percentage=refined_purity,
+        weight_grams=refined_grams,
+        fine_weight_grams=refined_fine,
+        rate_per_gram=rate,
+        total_purchase_cost=_dec(scrap.total_purchase_cost),
+        entry_type="REFINED_SCRAP",
+        supplier_name=scrap.supplier_name,
+        voucher_number=scrap.batch_number,
+        status="IN_STOCK",
+        extra={"refinedFrom": scrap.batch_number, "refiningLossFineGrams": float(loss)},
+    )
+    scraped_weight = scrap.weight_grams
+    scrap.status = REFINED_STATUS
+    scrap.weight_grams = _D("0")
+    scrap.fine_weight_grams = _D("0")
+    scrap.extra = {**(scrap.extra or {}), "refinedInto": refined.batch_number, "refiningLossFineGrams": float(loss)}
+    scrap.save(update_fields=["status", "weight_grams", "fine_weight_grams", "extra", "updated_at"])
+    StockMovement.objects.create(category="bullion", item_id=str(scrap.pk), sku_or_lot=scrap.batch_number,
+                                 movement_type="SCRAP_TO_REFINER", weight_delta=-scraped_weight,
+                                 reference_number=refined.batch_number, note=note or "Sent for refining")
+    StockMovement.objects.create(category="bullion", item_id=str(refined.pk), sku_or_lot=refined.batch_number,
+                                 movement_type="REFINED_INWARD", weight_delta=refined_grams,
+                                 reference_number=scrap.batch_number,
+                                 note=f"Refined from {scrap.batch_number}; refining loss {loss} g fine")
+    return refined, loss
+
+
+KARAT_PURITY = {"24K": "99.90", "22K": "91.60", "18K": "75.00", "14K": "58.50", "10K": "41.70", "9K": "37.50"}
+
+
+def purity_for_karat(label):
+    return KARAT_PURITY.get(str(label or "").upper().replace(" ", ""))
+
+
+def _locked_lot(lot_ref):
+    lot_ref = str(lot_ref or "").strip()
+    if not lot_ref:
+        return None
+    q = Q(lot_number=lot_ref)
+    if lot_ref.isdigit():
+        q |= Q(pk=int(lot_ref))
+    return DiamondLot.objects.active().select_for_update().filter(q).first()
+
+
+def issue_diamonds(lot_ref, carats, pieces=0, *, reference_number="", note="", movement_type="FACTORY_ISSUE"):
+    """Take diamonds out of one lot. The lot must be named; refuses a shortage."""
+    from inventory.models import StockMovement
+
+    carats = _dec(carats).quantize(GRAM)
+    pieces = max(0, int(pieces or 0))
+    if carats <= 0 and pieces <= 0:
+        return None
+    lot = _locked_lot(lot_ref)
+    if lot is None:
+        raise StockRuleError("Choose the diamond lot the stones are taken from.")
+    if lot.status in ("EXHAUSTED", "SOLD") and carats > 0:
+        raise InsufficientStock(f"Diamond lot {lot.lot_number} is exhausted.")
+    if carats > lot.available_carats:
+        raise InsufficientStock(
+            f"Lot {lot.lot_number} has {lot.available_carats:.3f} ct available; {carats:.3f} ct requested.")
+    if lot.total_pieces and pieces > lot.available_pieces:
+        raise InsufficientStock(
+            f"Lot {lot.lot_number} has {lot.available_pieces} pieces available; {pieces} requested.")
+    lot.available_carats -= carats
+    if lot.total_pieces:
+        lot.available_pieces -= pieces
+    if lot.available_carats <= 0:
+        lot.available_carats = _D("0")
+        lot.status = "EXHAUSTED"
+    lot.save(update_fields=["available_carats", "available_pieces", "status", "updated_at"])
+    StockMovement.objects.create(category="diamonds", item_id=str(lot.pk), sku_or_lot=lot.lot_number,
+                                 movement_type=movement_type, carats_delta=-carats,
+                                 reference_number=reference_number or "", note=note)
+    return lot
+
+
+def return_diamonds(lot_ref, carats, pieces=0, *, reference_number="", note=""):
+    """Put unused diamonds back into the lot they were issued from."""
+    from inventory.models import StockMovement
+
+    carats = _dec(carats).quantize(GRAM)
+    pieces = max(0, int(pieces or 0))
+    if carats <= 0 and pieces <= 0:
+        return None
+    lot = _locked_lot(lot_ref)
+    if lot is None:
+        raise StockRuleError("Choose the diamond lot the stones are returned to.")
+    if lot.available_carats + carats > lot.total_carats + GRAM:
+        raise StockRuleError(f"Returning {carats:.3f} ct would put lot {lot.lot_number} above its original "
+                         f"{lot.total_carats:.3f} ct.")
+    lot.available_carats += carats
+    if lot.total_pieces:
+        lot.available_pieces = min(lot.total_pieces, lot.available_pieces + pieces)
+    if lot.status == "EXHAUSTED" and lot.available_carats > 0:
+        lot.status = "IN_STOCK"
+    lot.save(update_fields=["available_carats", "available_pieces", "status", "updated_at"])
+    StockMovement.objects.create(category="diamonds", item_id=str(lot.pk), sku_or_lot=lot.lot_number,
+                                 movement_type="KARIGAR_RETURN", carats_delta=carats,
+                                 reference_number=reference_number or "", note=note)
+    return lot
+
+
+def returned_diamond_lot(carats, pieces=0, *, source, reference_number="", classification="", shape="", sieve_size=""):
+    """Stones handed back whose lot isn't known become a lot of their own."""
+    from core.base import make_code
+    from inventory.models import StockMovement
+
+    carats = _dec(carats).quantize(GRAM)
+    if carats <= 0:
+        raise StockRuleError("Enter the carats returned.")
+    pieces = max(0, int(pieces or 0))
+    lot = DiamondLot.objects.create(
+        lot_number=make_code("RET-DIA"), classification=classification or "Returned diamonds",
+        shape=shape or "Round", sieve_size=sieve_size, total_carats=carats, available_carats=carats,
+        total_pieces=pieces, available_pieces=pieces, supplier_name=f"Returned by {source}",
+        voucher_number=reference_number or "", status="IN_STOCK",
+        extra={"returnedFrom": source, "reference": reference_number or ""},
+    )
+    StockMovement.objects.create(category="diamonds", item_id=str(lot.pk), sku_or_lot=lot.lot_number,
+                                 movement_type="KARIGAR_RETURN", carats_delta=carats,
+                                 reference_number=reference_number or "", note=f"Returned by {source} (lot not given)")
+    return lot
+
+
+def material_sources(reference_number, diamonds_set_carats=None):
+    """Which gold batches and diamond lots went into work under a reference,
+    net of anything handed back, with the material cost.
+
+    `diamonds_set_carats` (the carats actually set in the piece) caps the
+    diamond cost when fewer stones were set than issued and not returned.
+    """
+    from inventory.models import StockMovement
+
+    if not reference_number:
+        return {"gold": [], "diamonds": [], "goldCost": 0.0, "diamondCost": 0.0, "materialCost": 0.0}
+    gold = [{
+        "batchId": str(lot.pk), "batchNumber": lot.batch_number, "grams": float(grams),
+        "purityPercentage": float(lot.purity_percentage), "ratePerGram": float(lot.rate_per_gram or 0),
+        "supplier": lot.supplier_name,
+    } for lot, grams in _issued_bullion(reference_number)]
+    gold_returned = sum((m.weight_delta for m in StockMovement.objects.filter(
+        category="bullion", reference_number=reference_number, movement_type__in=GOLD_IN_TYPES)), _D("0"))
+    gold_cost = sum(_D(str(g["grams"])) * _D(str(g["ratePerGram"])) for g in gold)
+    issued_grams = sum(_D(str(g["grams"])) for g in gold)
+    if issued_grams > 0 and gold_returned > 0:
+        gold_cost = gold_cost * max(_D("0"), issued_grams - gold_returned) / issued_grams
+
+    per_lot = {}
+    for m in StockMovement.objects.filter(category="diamonds", reference_number=reference_number):
+        per_lot[m.item_id] = per_lot.get(m.item_id, _D("0")) - m.carats_delta  # issued positive, returns negative
+    lots = {str(l.pk): l for l in DiamondLot.objects.filter(pk__in=[k for k in per_lot if k.isdigit()])}
+    diamonds = []
+    for lot_id, net in per_lot.items():
+        lot = lots.get(lot_id)
+        if lot is None or net <= 0:
+            continue
+        diamonds.append({
+            "lotId": lot_id, "lotNumber": lot.lot_number, "carats": float(net),
+            "classification": lot.classification, "shape": lot.shape,
+            "ratePerCarat": float(lot.rate_per_carat or 0), "supplier": getattr(lot, "supplier_name", ""),
+        })
+    net_carats = sum(_D(str(d["carats"])) for d in diamonds)
+    diamond_cost = sum(_D(str(d["carats"])) * _D(str(d["ratePerCarat"])) for d in diamonds)
+    if diamonds_set_carats is not None and net_carats > 0 and _dec(diamonds_set_carats) < net_carats:
+        diamond_cost = diamond_cost * _dec(diamonds_set_carats) / net_carats
+    return {
+        "gold": gold,
+        "goldReturnedGrams": float(gold_returned),
+        "diamonds": diamonds,
+        "goldCost": float(round(gold_cost, 2)),
+        "diamondCost": float(round(diamond_cost, 2)),
+        "materialCost": float(round(gold_cost + diamond_cost, 2)),
+    }

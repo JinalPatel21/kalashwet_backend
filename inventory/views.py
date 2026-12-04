@@ -1,10 +1,9 @@
-from pathlib import Path
-from django.core.files.storage import default_storage
 from django.db.models import Q
 from rest_framework.exceptions import NotFound
 from rest_framework.parsers import FormParser, JSONParser, MultiPartParser
 from rest_framework.response import Response
 
+from core.uploads import IMAGE, PDF, save_upload
 from core.base import ERPAPIView, ERPListCreateAPIView, ERPRetrieveUpdateDestroyAPIView
 from inventory.models import BullionStock, DiamondCertificate, DiamondLot, JewelleryStock, StoneAssortmentLog
 from inventory.serializers import (
@@ -189,9 +188,7 @@ class DiamondCertificateView(ERPListCreateAPIView):
         raw = dict(request.data.items()) if hasattr(request.data, "items") else dict(request.data)
         upload = request.FILES.get("certFile")
         if upload:
-            safe_name = Path(upload.name).name.replace(" ", "-")
-            saved = default_storage.save(f"erp/certificates/{safe_name}", upload)
-            raw["certUrl"] = default_storage.url(saved)
+            raw["certUrl"] = save_upload(upload, "erp/certificates", {IMAGE, PDF}, field="certFile")
         serializer = self.get_serializer(data=raw)
         serializer.is_valid(raise_exception=True)
         obj = serializer.save()
@@ -244,3 +241,25 @@ class StoneAssortmentView(ERPListCreateAPIView):
         except ValueError as exc:
             return self.error(str(exc), 400)
         return self.respond(row, "Diamond parcel assorted cleanly.", 201)
+
+
+class RefineScrapView(ERPAPIView):
+    """POST /v1/inventory/bullion/<id>/refine - turn a scrap batch into usable gold."""
+    erp_module = "inventory"
+    erp_permission_key = "INVENTORY"
+
+    def post(self, request, pk):
+        from django.db import transaction
+
+        from inventory.serializers import BullionStockSerializer
+        from inventory.services import StockRuleError, refine_scrap
+
+        data = request.data
+        try:
+            with transaction.atomic():
+                refined, loss = refine_scrap(pk, data.get("refinedWeightGrams"), data.get("refinedPurityPercentage"),
+                                             note=data.get("notes") or "")
+        except StockRuleError as exc:
+            return self.error(str(exc), 400)
+        return self.respond(BullionStockSerializer(refined).data,
+                            f"Refined into {refined.batch_number}; refining loss {loss} g fine gold.", 201)

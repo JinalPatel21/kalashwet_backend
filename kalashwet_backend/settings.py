@@ -18,6 +18,7 @@ mimetypes.add_type('image/avif', '.avif')
 from corsheaders.defaults import default_headers
 import dotenv
 import os
+import sys
 from kalashwet_backend.setting.function import *
 
 
@@ -91,9 +92,10 @@ INSTALLED_APPS = [
     'reports.apps.ReportsConfig',
     'crm.apps.CrmConfig',
 
-    'debug_toolbar',
     'corsheaders',
 ]
+if DEBUG:
+    INSTALLED_APPS.append('debug_toolbar')
 
 
 CORS_ALLOWED_ORIGINS = [
@@ -149,6 +151,10 @@ REST_FRAMEWORK = {
     'DEFAULT_THROTTLE_CLASSES': ['rest_framework.throttling.ScopedRateThrottle'],
     'DEFAULT_THROTTLE_RATES': {
         'login': os.environ.get('THROTTLE_LOGIN', '10/min'),
+        'public_lookup': os.environ.get('THROTTLE_PUBLIC_LOOKUP', '20/min'),
+        'cart_quote': os.environ.get('THROTTLE_CART_QUOTE', '60/min'),
+        'register': os.environ.get('THROTTLE_REGISTER', '10/hour'),
+        'token_refresh': os.environ.get('THROTTLE_TOKEN_REFRESH', '60/min'),
     },
 }
 
@@ -164,6 +170,7 @@ MIDDLEWARE = [
     'django.contrib.auth.middleware.AuthenticationMiddleware',
     'django.contrib.messages.middleware.MessageMiddleware',
     'django.middleware.clickjacking.XFrameOptionsMiddleware',
+    'pricing.middleware.MetalRateMemoMiddleware',
 ]
 
 ROOT_URLCONF = 'kalashwet_backend.urls'
@@ -237,9 +244,12 @@ USE_TZ = True
 
 DEFAULT_AUTO_FIELD = 'django.db.models.BigAutoField'
 
+# Short-lived access tokens limit what a leaked token (they sit in browser
+# storage) can do; all three clients renew them silently with the refresh
+# token, so users stay signed in for the refresh lifetime.
 SIMPLE_JWT = {
-    'ACCESS_TOKEN_LIFETIME': timedelta(days=7),
-    'REFRESH_TOKEN_LIFETIME': timedelta(days=7),
+    'ACCESS_TOKEN_LIFETIME': timedelta(minutes=int(os.environ.get('JWT_ACCESS_MINUTES', '60'))),
+    'REFRESH_TOKEN_LIFETIME': timedelta(days=int(os.environ.get('JWT_REFRESH_DAYS', '7'))),
     "ROTATE_REFRESH_TOKENS": True
 }
 
@@ -255,3 +265,40 @@ from .setting.debugtoolbar import *
 
 
 SECURE_PROXY_SSL_HEADER = ('HTTP_X_FORWARDED_PROTO', 'https')
+
+# --- Production hardening -------------------------------------------------
+# All on by default when DEBUG is off; each can be overridden from the env.
+# The test client speaks plain HTTP, so never redirect under `manage.py test`.
+TESTING = len(sys.argv) > 1 and sys.argv[1] == 'test'
+SECURE_SSL_REDIRECT = get_bool('SECURE_SSL_REDIRECT', not DEBUG) and not TESTING
+SESSION_COOKIE_SECURE = get_bool('SESSION_COOKIE_SECURE', not DEBUG)
+CSRF_COOKIE_SECURE = get_bool('CSRF_COOKIE_SECURE', not DEBUG)
+# HSTS makes browsers refuse plain HTTP for this host. It starts at one hour;
+# raise SECURE_HSTS_SECONDS (e.g. 31536000) once HTTPS is confirmed working.
+SECURE_HSTS_SECONDS = int(os.environ.get('SECURE_HSTS_SECONDS', '0' if DEBUG else '3600'))
+SECURE_HSTS_INCLUDE_SUBDOMAINS = get_bool('SECURE_HSTS_INCLUDE_SUBDOMAINS', False)
+SECURE_CONTENT_TYPE_NOSNIFF = True
+SECURE_REFERRER_POLICY = 'same-origin'
+
+# Keep database connections open between requests instead of reconnecting.
+DATABASES['default']['CONN_MAX_AGE'] = int(os.environ.get('DB_CONN_MAX_AGE', '60'))
+DATABASES['default']['CONN_HEALTH_CHECKS'] = True
+
+# Rate limits are counted in the cache. The default in-process cache gives
+# every worker its own counters, so with N workers each limit is N times
+# looser; set CACHE_URL (e.g. redis://localhost:6379/1) in production.
+if os.environ.get('CACHE_URL'):
+    CACHES = {'default': {'BACKEND': 'django.core.cache.backends.redis.RedisCache',
+                          'LOCATION': os.environ['CACHE_URL']}}
+
+# Without this, errors with DEBUG off only go to ADMINS by email (none are
+# set), so payment and server errors would be invisible. Log to stderr for
+# the process manager / container to collect.
+LOGGING = {
+    'version': 1,
+    'disable_existing_loggers': False,
+    'formatters': {'plain': {'format': '%(asctime)s %(levelname)s %(name)s: %(message)s'}},
+    'handlers': {'console': {'class': 'logging.StreamHandler', 'formatter': 'plain'}},
+    'root': {'handlers': ['console'], 'level': os.environ.get('LOG_LEVEL', 'INFO')},
+    'loggers': {'django': {'handlers': ['console'], 'level': 'INFO', 'propagate': False}},
+}

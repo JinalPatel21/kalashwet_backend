@@ -17,6 +17,15 @@ class MetalRate(TimeStampedModel):
     purity = models.CharField(max_length=10, choices=Purity.choices, unique=True)
     rate_per_gram = models.DecimalField(max_digits=12, decimal_places=2)
 
+    def save(self, *args, **kwargs):
+        super().save(*args, **kwargs)
+        _forget_memoised_rates()
+
+    def delete(self, *args, **kwargs):
+        result = super().delete(*args, **kwargs)
+        _forget_memoised_rates()
+        return result
+
     class Meta:
         ordering = ['purity']
 
@@ -58,3 +67,12 @@ class Coupon(TimeStampedModel):
 
     def __str__(self):
         return self.code
+
+
+def _forget_memoised_rates():
+    """A rate changed: drop any lookups memoised for the current request."""
+    from .services import _rate_memo
+
+    memo = _rate_memo.get()
+    if memo:
+        memo.clear()

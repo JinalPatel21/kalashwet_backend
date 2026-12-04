@@ -1,5 +1,6 @@
 from django.contrib.auth import get_user_model
 from django.contrib.auth.password_validation import validate_password
+from django.core.exceptions import ValidationError as DjangoValidationError
 from rest_framework import serializers
 from rest_framework.exceptions import AuthenticationFailed
 from rest_framework_simplejwt.serializers import TokenRefreshSerializer
@@ -146,16 +147,33 @@ class CustomerRegisterSerializer(serializers.Serializer):
     last_name = serializers.CharField(max_length=150, required=False, allow_blank=True, default='')
     email = serializers.EmailField(required=False, allow_blank=True, default='')
     phone = serializers.CharField(max_length=20, required=False, allow_blank=True, default='')
-    password = serializers.CharField(write_only=True, min_length=6)
+    password = serializers.CharField(write_only=True, max_length=128, trim_whitespace=False)
 
     def validate(self, attrs):
-        email = attrs.get('email', '').strip()
-        phone = attrs.get('phone', '').strip()
+        from .phones import normalize_mobile, phone_lookup_values
+
+        # Emails are compared case-insensitively (as login does) and stored
+        # lower-case; phones are stored as the bare 10-digit mobile, so the
+        # same person can't register twice under two spellings.
+        email = attrs.get('email', '').strip().lower()
+        raw_phone = attrs.get('phone', '').strip()
+        phone = ''
+        if raw_phone:
+            phone = normalize_mobile(raw_phone)
+            if not phone:
+                raise serializers.ValidationError({'phone': 'Enter a valid 10-digit mobile number.'})
         if not email and not phone:
             raise serializers.ValidationError('Either email or phone is required.')
-        if email and User.objects.filter(email=email).exists():
+        if email and User.objects.filter(email__iexact=email).exists():
             raise serializers.ValidationError({'email': 'A user with this email already exists.'})
-        if phone and User.objects.filter(phone=phone).exists():
+        if phone and User.objects.filter(phone__in=phone_lookup_values(raw_phone)).exists():
             raise serializers.ValidationError({'phone': 'A user with this phone number already exists.'})
+        candidate = User(email=email or None, phone=phone or None,
+                         first_name=attrs.get('first_name', ''), last_name=attrs.get('last_name', ''))
+        try:
+            validate_password(attrs['password'], user=candidate)
+        except DjangoValidationError as exc:
+            raise serializers.ValidationError({'password': list(exc.messages)})
+        attrs['email'], attrs['phone'] = email, phone
         return attrs
 

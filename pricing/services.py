@@ -1,3 +1,5 @@
+from contextlib import contextmanager
+from contextvars import ContextVar
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 
 GST_RATE = Decimal('0.03')  # 3% GST on jewellery in India
@@ -14,12 +16,31 @@ DEFAULT_RATES = {
 }
 
 
+# Rates looked up during one request, so a product listing prices every
+# variant with one query per purity instead of one per variant. Scoped to a
+# request (see MetalRateMemoMiddleware) so a rate change is seen at once.
+_rate_memo: ContextVar[dict | None] = ContextVar('metal_rate_memo', default=None)
+
+
+@contextmanager
+def metal_rate_memo():
+    token = _rate_memo.set({})
+    try:
+        yield
+    finally:
+        _rate_memo.reset(token)
+
+
 def get_metal_rate(purity: str) -> Decimal:
     from .models import MetalRate
+    memo = _rate_memo.get()
+    if memo is not None and purity in memo:
+        return memo[purity]
     rate_obj = MetalRate.objects.filter(purity=purity).first()
-    if rate_obj:
-        return Decimal(rate_obj.rate_per_gram)
-    return DEFAULT_RATES.get(purity, Decimal('10000'))
+    rate = Decimal(rate_obj.rate_per_gram) if rate_obj else DEFAULT_RATES.get(purity, Decimal('10000'))
+    if memo is not None:
+        memo[purity] = rate
+    return rate
 
 
 def get_shipping_fee() -> Decimal:

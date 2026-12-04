@@ -24,7 +24,9 @@ class HasERPModuleAccess(BasePermission):
         assignment = ERPRoleAssignment.objects.select_related("role").filter(email=email).first()
         if not assignment:
             return False
-        permission = (assignment.role.permissions or {}).get(key) or {}
+        permissions = assignment.role.permissions or {}
+        # '*' grants every module, as the ERP client already treats it.
+        permission = permissions.get(key) or permissions.get("*") or {}
         action = {
             "GET": "view", "HEAD": "view", "OPTIONS": "view",
             "POST": "manage", "PUT": "manage", "PATCH": "manage", "DELETE": "manage",
