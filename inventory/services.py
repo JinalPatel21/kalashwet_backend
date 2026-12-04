@@ -229,3 +229,118 @@ def available_resources():
         "bullionBatchesCount": bullion.count(),
         "diamondPacketsCount": diamonds.count(),
     }
+
+
+@transaction.atomic
+def bulk_scan_inventory_items(session_code, codes):
+    results = {"matched": [], "duplicates": [], "missing": []}
+    for raw in codes or []:
+        code = str(raw or "").strip()
+        if not code:
+            continue
+        data, err = scan_inventory_item(session_code, code)
+        if err:
+            results["missing"].append({"code": code, "reason": err})
+        elif data.get("duplicate"):
+            results["duplicates"].append(code)
+        else:
+            results["matched"].append(data.get("scanned"))
+    session = active_session(session_code)
+    return {"session": serialize_session(session), "results": results}
+
+
+@transaction.atomic
+def assort_diamond_packets(payload):
+    from decimal import Decimal
+    from core.base import make_code
+    from inventory.models import StoneAssortmentLog, StockMovement
+    from inventory.serializers import StoneAssortmentLogSerializer
+
+    data = dict(payload or {})
+    source_id = data.get("sourceLotId") or data.get("source_lot_id")
+    source_lot = DiamondLot.objects.active().select_for_update().filter(pk=int(source_id)).first() if str(source_id).isdigit() else None
+    if not source_lot:
+        raise ValueError("Select a valid source diamond packet.")
+
+    src_cts = Decimal(str(data.get("sourceCarats") or data.get("source_carats") or 0))
+    src_pcs = int(data.get("sourcePieces") or data.get("source_pieces") or 0)
+    out_cts = Decimal(str(data.get("outputCarats") or data.get("output_carats") or src_cts))
+    out_pcs = int(data.get("outputPieces") or data.get("output_pieces") or src_pcs)
+    if src_cts <= 0:
+        raise ValueError("Source carats to assort must be greater than zero.")
+    if source_lot.available_carats < src_cts:
+        raise ValueError(f"Insufficient carats in lot {source_lot.lot_number} (available: {source_lot.available_carats}).")
+
+    loss_cts = max(Decimal("0.000"), src_cts - out_cts)
+    action_type = str(data.get("actionType") or "SPLIT_PARCEL").upper()
+
+    target_id = data.get("targetLotId") or data.get("target_lot_id")
+    target_lot = DiamondLot.objects.active().select_for_update().filter(pk=int(target_id)).first() if str(target_id).isdigit() else None
+    if not target_lot and out_cts > 0:
+        target_lot = DiamondLot.objects.create(
+            lot_number=data.get("newLotNumber") or make_code("ASSORT"),
+            barcode=make_code("DIA"),
+            classification=data.get("classification") or source_lot.classification,
+            shape=data.get("shape") or source_lot.shape,
+            color=data.get("color") or source_lot.color,
+            clarity=data.get("clarity") or source_lot.clarity,
+            sieve_size=data.get("sieveSize") or source_lot.sieve_size,
+            total_carats=out_cts,
+            available_carats=out_cts,
+            total_pieces=out_pcs,
+            available_pieces=out_pcs,
+            rate_per_carat=Decimal(str(data.get("ratePerCarat") or source_lot.rate_per_carat or 0)),
+            location=data.get("location") or source_lot.location,
+            status="IN_STOCK",
+        )
+    elif target_lot:
+        target_lot.total_carats += out_cts
+        target_lot.available_carats += out_cts
+        target_lot.total_pieces += out_pcs
+        target_lot.available_pieces += out_pcs
+        target_lot.status = "IN_STOCK"
+        target_lot.save(update_fields=["total_carats", "available_carats", "total_pieces", "available_pieces", "status", "updated_at"])
+
+    source_lot.available_carats = max(Decimal("0.000"), source_lot.available_carats - src_cts)
+    source_lot.available_pieces = max(0, source_lot.available_pieces - src_pcs)
+    if source_lot.available_carats <= Decimal("0.0001"):
+        source_lot.status = "EXHAUSTED"
+    else:
+        source_lot.status = "PARTIALLY_ISSUED"
+    source_lot.save(update_fields=["available_carats", "available_pieces", "status", "updated_at"])
+
+    assortment_no = make_code("ASRT")
+    StockMovement.objects.create(
+        category="diamonds",
+        item_id=str(source_lot.pk),
+        sku_or_lot=source_lot.lot_number,
+        movement_type="ASSORT_OUT",
+        carats_delta=-src_cts,
+        reference_number=assortment_no,
+        note=f"{action_type} into {target_lot.lot_number if target_lot else 'new'}",
+    )
+    if target_lot:
+        StockMovement.objects.create(
+            category="diamonds",
+            item_id=str(target_lot.pk),
+            sku_or_lot=target_lot.lot_number,
+            movement_type="ASSORT_IN",
+            carats_delta=out_cts,
+            reference_number=assortment_no,
+            note=f"From {source_lot.lot_number}",
+        )
+
+    log = StoneAssortmentLog.objects.create(
+        assortment_number=assortment_no,
+        assortment_date=data.get("assortmentDate") or now_iso()[:10],
+        action_type=action_type,
+        source_lot=source_lot,
+        target_lot=target_lot,
+        source_carats=src_cts,
+        source_pieces=src_pcs,
+        output_carats=out_cts,
+        output_pieces=out_pcs,
+        loss_carats=loss_cts,
+        notes=data.get("notes") or "",
+    )
+    return StoneAssortmentLogSerializer(log).data

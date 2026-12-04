@@ -195,6 +195,16 @@ class Command(BaseCommand):
                         "sieves": sieve_presets,
                         "mmSizes": mm_diameter_presets,
                     },
+                    "billing": {
+                        "imagePresets": [
+                            {"label": "Ring", "url": "/media/categories/ring.webp"},
+                            {"label": "Earrings", "url": "/media/categories/earrings.webp"},
+                            {"label": "Necklace", "url": "/media/categories/Necklaces.png"},
+                            {"label": "Bracelet", "url": "/media/categories/bracelets.webp"},
+                            {"label": "Bangle", "url": "/media/categories/bangles.webp"},
+                            {"label": "Pendant", "url": "/media/categories/pendant.webp"},
+                        ]
+                    },
                 },
             },
         )
@@ -325,6 +335,8 @@ class Command(BaseCommand):
                 "title": "Aanya Oval Solitaire Ring",
                 "category": "Rings",
                 "description": "Cathedral basket solitaire ring crafted for 18K and 14K gold casting.",
+                "image_url": "/media/categories/ring.webp",
+                "files": {"images": ["/media/categories/ring.webp"]},
                 "metal_variants": [
                     {"purity": "18K", "grossWeightGrams": 3.45, "netWeightGrams": 3.20},
                     {"purity": "14K", "grossWeightGrams": 3.10, "netWeightGrams": 2.85},
@@ -340,6 +352,8 @@ class Command(BaseCommand):
                 "title": "Kavya Pave Halo Drop Earrings",
                 "category": "Earrings",
                 "description": "Daily-to-festive halo drops with screw-back South Indian locks.",
+                "image_url": "/media/categories/earrings.webp",
+                "files": {"images": ["/media/categories/earrings.webp"]},
                 "metal_variants": [{"purity": "18K", "grossWeightGrams": 5.20, "netWeightGrams": 4.90}],
                 "diamonds": [{"stoneType": "CVD", "shape": "Round", "pieces": 24, "carats": 0.72, "color": "F", "clarity": "VS1"}],
             },
@@ -350,6 +364,8 @@ class Command(BaseCommand):
                 "title": "Vivaah Emerald Riviera Necklace",
                 "category": "Necklaces",
                 "description": "Graduated tennis bridal necklace in 18K yellow gold.",
+                "image_url": "/media/categories/Necklaces.png",
+                "files": {"images": ["/media/categories/Necklaces.png"]},
                 "metal_variants": [{"purity": "18K", "grossWeightGrams": 24.80, "netWeightGrams": 23.10}],
                 "diamonds": [{"stoneType": "CVD", "shape": "Emerald", "pieces": 42, "carats": 8.40, "color": "D", "clarity": "VVS1"}],
             },
@@ -399,6 +415,7 @@ class Command(BaseCommand):
                 "huid": "AB12CD",
                 "location": "Main Safe Vault",
                 "status": "IN_STOCK",
+                "extra": {"image": "/media/categories/ring.webp"},
             },
         )
         j2, _ = JewelleryStock.objects.update_or_create(
@@ -419,6 +436,7 @@ class Command(BaseCommand):
                 "huid": "EF34GH",
                 "location": "Main Safe Vault",
                 "status": "IN_STOCK",
+                "extra": {"image": "/media/categories/earrings.webp"},
             },
         )
         b1, _ = BullionStock.objects.update_or_create(
@@ -671,7 +689,30 @@ class Command(BaseCommand):
                 "status": "PAID",
                 "payment_status": "PAID",
                 "items": [
-                    {"title": "Aanya Oval Solitaire Ring", "hsn": "7113", "qty": 1, "taxableAmount": 74500, "gstRate": 3, "total": 76735}
+                    {
+                        "id": "item-1",
+                        "designNumber": "KS-RN-101",
+                        "sku": "KW-KSRN101-001",
+                        "description": "Aanya Oval Solitaire Ring",
+                        "category": "Rings",
+                        "metalColor": "Yellow Gold",
+                        "ringSize": "12",
+                        "hsnCode": "7113",
+                        "goldPurity": "18K",
+                        "grossWeightGrams": 3.480,
+                        "netWeightGrams": 3.220,
+                        "goldRatePerGram": 9687,
+                        "goldValue": 31192,
+                        "diamondCarats": 1.050,
+                        "diamondPieces": 1,
+                        "diamondRatePerCarat": 39500,
+                        "diamondValue": 41475,
+                        "diamondBreakdown": [{"shape": "Oval", "code": "OVL VVS2 E", "size": "Solitaire", "pieces": 1, "carats": 1.05, "rate": 39500, "amount": 41475}],
+                        "makingRatePerGram": 570,
+                        "makingCharges": 1833,
+                        "qty": 1,
+                        "totalAmount": 74500,
+                    }
                 ],
                 "payments": [{"amount": 76735, "mode": "UPI", "date": today}],
             },

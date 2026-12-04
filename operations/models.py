@@ -299,6 +299,57 @@ class BankStatementLine(ActiveModel):
         return f"{self.statement_date} {self.reference or self.description}"
 
 
+class InsurancePolicy(ActiveModel):
+    policy_number = models.CharField(max_length=80, unique=True, db_index=True)
+    insurer = models.CharField(max_length=180)
+    policy_type = models.CharField(max_length=40, default="JEWELLERS_BLOCK")  # JEWELLERS_BLOCK | TRANSIT | VAULT_ALL_RISK
+    sum_insured = MoneyField()
+    premium_amount = MoneyField()
+    valid_from = models.CharField(max_length=20, blank=True, default="")
+    valid_to = models.CharField(max_length=20, blank=True, default="")
+    branch_or_vault = models.CharField(max_length=120, blank=True, default="Main Safe Vault")
+    status = models.CharField(max_length=30, default="ACTIVE", db_index=True)
+    notes = models.TextField(blank=True, default="")
+
+    class Meta:
+        ordering = ["-id"]
+
+
+class ExhibitionEvent(ActiveModel):
+    event_code = models.CharField(max_length=60, unique=True, db_index=True)
+    title = models.CharField(max_length=180)
+    city = models.CharField(max_length=100, blank=True, default="")
+    venue = models.CharField(max_length=180, blank=True, default="")
+    start_date = models.CharField(max_length=20, blank=True, default="")
+    end_date = models.CharField(max_length=20, blank=True, default="")
+    memo_numbers = models.JSONField(default=list, blank=True)
+    total_stock_value = MoneyField()
+    sold_amount = MoneyField()
+    expenses_amount = MoneyField()
+    status = models.CharField(max_length=30, default="PLANNED", db_index=True)  # PLANNED | LIVE | SETTLED
+    notes = models.TextField(blank=True, default="")
+
+    class Meta:
+        ordering = ["-id"]
+
+
+class TDSEntry(ActiveModel):
+    entry_number = models.CharField(max_length=80, unique=True, db_index=True)
+    deduction_date = models.CharField(max_length=20, db_index=True)
+    section_code = models.CharField(max_length=30, default="194C")  # 194C | 194H | 194J | 206C(1H)
+    party_name = models.CharField(max_length=180)
+    party_pan = models.CharField(max_length=20, blank=True, default="")
+    gross_amount = MoneyField()
+    tax_rate_pct = models.DecimalField(max_digits=5, decimal_places=2, default=1.0)
+    tax_deducted_amount = MoneyField()
+    challan_number = models.CharField(max_length=80, blank=True, default="")
+    status = models.CharField(max_length=30, default="DEDUCTED", db_index=True)  # DEDUCTED | DEPOSITED
+    notes = models.CharField(max_length=255, blank=True, default="")
+
+    class Meta:
+        ordering = ["-id"]
+
+
 class PostedFinanceSource(TimeStampedModel):
     source_kind = models.CharField(max_length=40, db_index=True)
     source_id = models.CharField(max_length=80, db_index=True)

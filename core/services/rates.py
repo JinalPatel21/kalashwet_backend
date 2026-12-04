@@ -30,6 +30,9 @@ def get_rates_record():
 
 
 def serialize_rates(record):
+    provider_rates = dict(record.provider_rates or {})
+    live_gold = number(provider_rates.get("liveGold24k"))
+    live_silver = number(provider_rates.get("liveSilver"))
     data = {
         "gold24k": float(record.gold_24k),
         "gold22k": float(record.gold_22k),
@@ -42,7 +45,12 @@ def serialize_rates(record):
         "naturalDiamondPerCarat": float(record.natural_diamond_per_carat),
         "source": record.source,
         "sourceRow": record.source_row,
-        "providerRates": record.provider_rates or {},
+        "providerRates": provider_rates,
+        "marketFeed": {
+            "gold24k": live_gold if live_gold is not None else float(record.gold_24k),
+            "silver": live_silver if live_silver is not None else float(record.silver),
+            "updatedAt": provider_rates.get("liveUpdatedAt") or (record.last_updated.isoformat() if record.last_updated else now_iso()),
+        },
         "lastUpdated": record.last_updated.isoformat() if record.last_updated else now_iso(),
         **(record.extra_rates or {}),
     }
@@ -102,6 +110,8 @@ def update_manual_rates(body):
             return None
         record.gold_24k = Decimal(str(gold))
         computed = purity_rates(gold, body, get_settings_data())
+        if number(body.get("gold9k")) and "gold9k" not in computed:
+            computed["gold9k"] = number(body.get("gold9k"))
         _apply_purity_fields(record, computed)
     for api_key, field_name in (
         ("silver", "silver"),
@@ -114,21 +124,31 @@ def update_manual_rates(body):
             setattr(record, field_name, Decimal(str(value)))
     record.source = "manual"
     record.save()
+    with _live_cache_lock:
+        _live_cache["payload"] = None
     return serialize_rates(record)
 
 
 @transaction.atomic
 def save_live_rates(parsed):
     record = get_rates_record()
-    record.gold_24k = Decimal(str(parsed["gold24k"]))
-    current = serialize_rates(record)
-    computed = purity_rates(parsed["gold24k"], current, get_settings_data())
-    _apply_purity_fields(record, computed)
-    if parsed["silver"] is not None:
-        record.silver = Decimal(str(parsed["silver"]))
-    record.provider_rates = parsed["providerRates"]
-    record.source = "moonstar-broadcast"
+    provider = dict(parsed.get("providerRates") or {})
+    provider["liveGold24k"] = parsed["gold24k"]
+    provider["liveSilver"] = parsed["silver"]
+    provider["liveUpdatedAt"] = now_iso()
+    record.provider_rates = provider
     record.source_row = parsed["sourceRow"]
+
+    # Fluctuating feed is for reference display only; never overwrite user-entered/existing rates
+    if float(record.gold_24k or 0) <= 0:
+        record.gold_24k = Decimal(str(parsed["gold24k"]))
+        computed = purity_rates(parsed["gold24k"], serialize_rates(record), get_settings_data())
+        _apply_purity_fields(record, computed)
+        if not record.source:
+            record.source = "moonstar-broadcast"
+    if float(record.silver or 0) <= 0 and parsed["silver"] is not None:
+        record.silver = Decimal(str(parsed["silver"]))
+
     record.save()
     return serialize_rates(record)
 

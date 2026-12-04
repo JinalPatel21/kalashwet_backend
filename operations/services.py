@@ -12,7 +12,9 @@ from operations.models import (
     Branch,
     EInvoiceRecord,
     EWayBillRecord,
+    ExhibitionEvent,
     HallmarkingJob,
+    InsurancePolicy,
     JournalEntry,
     LedgerAccount,
     PostedFinanceSource,
@@ -23,6 +25,7 @@ from operations.models import (
     StockTransfer,
     Supplier,
     SupplierPayment,
+    TDSEntry,
 )
 from operations.serializers import (
     ApprovalMemoSerializer,
@@ -30,7 +33,9 @@ from operations.serializers import (
     BranchSerializer,
     EInvoiceRecordSerializer,
     EWayBillRecordSerializer,
+    ExhibitionEventSerializer,
     HallmarkingJobSerializer,
+    InsurancePolicySerializer,
     JournalEntrySerializer,
     LedgerAccountSerializer,
     PurchaseOrderSerializer,
@@ -40,6 +45,7 @@ from operations.serializers import (
     StockTransferSerializer,
     SupplierPaymentSerializer,
     SupplierSerializer,
+    TDSEntrySerializer,
 )
 
 RESOURCE_REGISTRY = {
@@ -57,6 +63,9 @@ RESOURCE_REGISTRY = {
     "accounts": (LedgerAccount, LedgerAccountSerializer),
     "journals": (JournalEntry, JournalEntrySerializer),
     "bank_lines": (BankStatementLine, BankStatementLineSerializer),
+    "insurance_policies": (InsurancePolicy, InsurancePolicySerializer),
+    "exhibition_events": (ExhibitionEvent, ExhibitionEventSerializer),
+    "tds_entries": (TDSEntry, TDSEntrySerializer),
 }
 
 STOCK_CATEGORY_MAP = {
@@ -154,6 +163,13 @@ def operations_desk():
         "hallmarkingJobs": HallmarkingJobSerializer(HallmarkingJob.objects.active(), many=True).data,
         "einvoices": EInvoiceRecordSerializer(EInvoiceRecord.objects.active(), many=True).data,
         "ewaybillRecords": EWayBillRecordSerializer(EWayBillRecord.objects.active(), many=True).data,
+        "insurancePolicies": InsurancePolicySerializer(InsurancePolicy.objects.active(), many=True).data,
+        "exhibitionEvents": ExhibitionEventSerializer(ExhibitionEvent.objects.active(), many=True).data,
+        "tdsEntries": TDSEntrySerializer(TDSEntry.objects.active(), many=True).data,
+        "accounts": LedgerAccountSerializer(LedgerAccount.objects.active(), many=True).data,
+        "journals": JournalEntrySerializer(JournalEntry.objects.active(), many=True).data,
+        "bankLines": BankStatementLineSerializer(BankStatementLine.objects.active(), many=True).data,
+        "auditLog": [],
         "finance": finance_summary(),
     }
 
@@ -291,6 +307,13 @@ def create_operations_resource(resource, payload):
 
     if resource == "purchase_orders":
         supplier = _get_object_by_pk(Supplier, data.get("supplierId") or data.get("supplier_id") or "")
+        po_lines = data.get("lines") if isinstance(data.get("lines"), list) else (data.get("items") or [])
+        computed_total = sum(
+            _to_float(line.get("unitRate") if line.get("unitRate") is not None else line.get("amount"), 0.0)
+            * (_to_float(line.get("orderedQuantity"), 1.0) or 1.0)
+            for line in po_lines
+            if isinstance(line, dict)
+        )
         obj = PurchaseOrder.objects.create(
             po_number=data.get("poNumber") or data.get("po_number") or make_code("PO"),
             supplier=supplier,
@@ -298,9 +321,9 @@ def create_operations_resource(resource, payload):
             category=data.get("category") or "JEWELLERY",
             order_date=data.get("orderDate") or data.get("order_date") or _today_str(),
             expected_date=data.get("expectedDate") or data.get("expected_date") or "",
-            total_amount=_to_dec(data.get("totalAmount") or data.get("total_amount") or 0),
+            total_amount=_to_dec(data.get("totalAmount") or data.get("total_amount") or computed_total),
             status=data.get("status") or "OPEN",
-            items=data.get("items") or [],
+            items=po_lines,
             notes=data.get("notes") or "",
             extra=data.get("extra") or {},
         )
@@ -311,21 +334,30 @@ def create_operations_resource(resource, payload):
         if supplier:
             supplier = Supplier.objects.select_for_update().get(pk=supplier.pk)
         po = _get_object_by_pk(PurchaseOrder, data.get("purchaseOrderId") or data.get("purchase_order_id") or "")
-        total_amount = _to_dec(data.get("totalAmount") or data.get("total_amount") or 0)
+        total_amount = _to_dec(data.get("totalAmount") or data.get("total_amount") or data.get("total") or 0)
         paid_amount = _to_dec(data.get("paidAmount") or data.get("paid_amount") or 0)
+        extra = dict(data.get("extra") or {})
+        if data.get("supplierInvoiceNumber"):
+            extra["supplierInvoiceNumber"] = data["supplierInvoiceNumber"]
+        raw_lines = data.get("lines") if isinstance(data.get("lines"), list) else None
+        raw_items = data.get("items") if isinstance(data.get("items"), list) else None
+        items_list = raw_items or [
+            {"category": line.get("category"), **(line.get("item") or {})} if isinstance(line, dict) and isinstance(line.get("item"), dict) else line
+            for line in (raw_lines or [])
+        ]
         receipt = PurchaseReceipt.objects.create(
-            receipt_number=data.get("receiptNumber") or data.get("receipt_number") or make_code("GRN"),
+            receipt_number=data.get("receiptNumber") or data.get("receipt_number") or data.get("supplierInvoiceNumber") or make_code("GRN"),
             purchase_order=po,
             supplier=supplier,
             supplier_name=data.get("supplierName") or data.get("supplier_name") or (supplier.name if supplier else ""),
-            category=data.get("category") or "jewellery",
-            receipt_date=data.get("receiptDate") or data.get("receipt_date") or _today_str(),
+            category=data.get("category") or (items_list[0].get("category") if items_list and isinstance(items_list[0], dict) else "JEWELLERY"),
+            receipt_date=data.get("receiptDate") or data.get("receipt_date") or data.get("date") or _today_str(),
             total_amount=total_amount,
             paid_amount=paid_amount,
             payment_mode=data.get("paymentMode") or data.get("payment_mode") or "Bank Transfer",
-            items=data.get("items") or [],
+            items=items_list,
             notes=data.get("notes") or "",
-            extra=data.get("extra") or {},
+            extra=extra,
         )
         if supplier and total_amount > paid_amount:
             supplier.balance_due = supplier.balance_due + (total_amount - paid_amount)
@@ -636,6 +668,32 @@ def update_operations_resource(resource, pk, action=None, payload=None):
             (["ackDate", "ack_date"], "ack_date", None), (["status"], "status", None),
             (["payload"], "payload", None),
         ],
+        "insurance_policies": [
+            (["policyNumber", "policy_number"], "policy_number", None),
+            (["insurer"], "insurer", None),
+            (["policyType", "policy_type"], "policy_type", None),
+            (["sumInsured", "sum_insured"], "sum_insured", _to_dec),
+            (["premiumAmount", "premium_amount"], "premium_amount", _to_dec),
+            (["validFrom", "valid_from"], "valid_from", None),
+            (["validTo", "valid_to"], "valid_to", None),
+            (["branchOrVault", "branch_or_vault"], "branch_or_vault", None),
+            (["status"], "status", None),
+        ],
+        "exhibition_events": [
+            (["title"], "title", None), (["city"], "city", None), (["venue"], "venue", None),
+            (["totalStockValue", "total_stock_value"], "total_stock_value", _to_dec),
+            (["soldAmount", "sold_amount"], "sold_amount", _to_dec),
+            (["expensesAmount", "expenses_amount"], "expenses_amount", _to_dec),
+            (["status"], "status", None),
+        ],
+        "tds_entries": [
+            (["sectionCode", "section_code"], "section_code", None),
+            (["partyName", "party_name"], "party_name", None),
+            (["partyPan", "party_pan"], "party_pan", None),
+            (["grossAmount", "gross_amount"], "gross_amount", _to_dec),
+            (["taxRatePct", "tax_rate_pct"], "tax_rate_pct", _to_dec),
+            (["challanNumber", "challan_number"], "challan_number", None),
+        ],
     }
 
     if resource in generic_maps:
@@ -743,34 +801,96 @@ def _find_invoice(invoice_id):
 
 
 def preview_einvoice(invoice_id):
+    from core.services.settings import get_settings_data
     invoice = _find_invoice(invoice_id)
     if not invoice:
         return None
     existing = EInvoiceRecord.objects.active().filter(invoice=invoice).first()
+    company = get_settings_data().get("company") or {}
+    gst_amt = float(invoice.gst_amount or 0)
+    taxable = float(invoice.taxable_amount or 0)
+    total = float(invoice.total_amount or 0)
+    nic_payload = {
+        "Version": "1.1",
+        "TranDtls": {"TaxSch": "GST", "SupTyp": "B2B" if (invoice.customer_gstin or "").strip() else "B2C"},
+        "DocDtls": {"Typ": "INV", "No": invoice.invoice_number, "Dt": invoice.invoice_date},
+        "SellerDtls": {
+            "Gstin": company.get("gstin") or "",
+            "LglNm": company.get("legalName") or "",
+            "Addr1": company.get("address") or "",
+            "Loc": company.get("city") or "",
+            "Pin": int(company["postalCode"]) if str(company.get("postalCode", "")).isdigit() else 395003,
+            "Stcd": str(company.get("stateCode") or "24"),
+        },
+        "BuyerDtls": {
+            "Gstin": (invoice.customer_gstin or "").strip() or "URP",
+            "LglNm": invoice.customer_name or "Walk-in Client",
+            "Pos": str(company.get("stateCode") or "24"),
+        },
+        "ItemList": [
+            {
+                "SlNo": str(idx),
+                "PrdDesc": it.get("title") or it.get("description") or it.get("category") or "Fine Jewellery",
+                "HsnCd": str(it.get("hsn") or "7113"),
+                "Qty": float(it.get("netWeightGrams") or it.get("grossWeightGrams") or 1),
+                "Unit": "GMS",
+                "TotAmt": float(it.get("totalAmount") or it.get("amount") or taxable),
+                "GstRt": float(invoice.gst_rate or 3),
+            }
+            for idx, it in enumerate((invoice.items or []), start=1)
+        ],
+        "ValDtls": {
+            "AssVal": round(taxable, 2),
+            "CgstVal": round(gst_amt / 2, 2),
+            "SgstVal": round(gst_amt / 2, 2),
+            "IgstVal": 0.0,
+            "TotInvVal": round(total, 2),
+        },
+    }
     return {
         "invoiceId": str(invoice.pk),
         "invoiceNumber": invoice.invoice_number,
         "invoiceDate": invoice.invoice_date,
         "customerName": invoice.customer_name,
         "customerGstin": invoice.customer_gstin,
-        "taxableAmount": float(invoice.taxable_amount),
-        "gstAmount": float(invoice.gst_amount),
-        "totalAmount": float(invoice.total_amount),
+        "taxableAmount": taxable,
+        "gstAmount": gst_amt,
+        "totalAmount": total,
         "items": invoice.items,
         "registered": bool(existing),
         "einvoice": EInvoiceRecordSerializer(existing).data if existing else None,
+        "nicPayload": nic_payload,
     }
 
 
 @transaction.atomic
 def register_einvoice(invoice_id, payload):
+    from core.services.settings import get_settings_data
     invoice = _find_invoice(invoice_id)
     if not invoice:
         return None
     data = dict(payload or {})
-    irn = data.get("irn") or f"IRN-{invoice.invoice_number}-{make_code('GST')[-6:]}"
-    ack_no = data.get("ackNo") or data.get("ack_no") or make_code("ACK")
-    ack_date = data.get("ackDate") or data.get("ack_date") or now_iso()
+    integrations = get_settings_data().get("integrations") or {}
+    gsp_url = (integrations.get("gspApiUrl") or "").strip()
+    gsp_client = (integrations.get("gspClientId") or "").strip()
+
+    live_response = None
+    if not data.get("irn") and gsp_url and gsp_client:
+        import requests
+        preview = preview_einvoice(invoice_id) or {}
+        headers = {"client_id": gsp_client}
+        if integrations.get("gspClientSecret"):
+            headers["client_secret"] = integrations.get("gspClientSecret")
+        try:
+            resp = requests.post(gsp_url, json=preview.get("nicPayload", {}), headers=headers, timeout=10)
+            if resp.ok:
+                live_response = resp.json() if resp.content else {}
+        except Exception:
+            live_response = None
+
+    irn = data.get("irn") or (live_response or {}).get("Irn") or f"IRN-{invoice.invoice_number}-{make_code('GST')[-6:]}"
+    ack_no = data.get("ackNo") or data.get("ack_no") or str((live_response or {}).get("AckNo") or make_code("ACK"))
+    ack_date = data.get("ackDate") or data.get("ack_date") or (live_response or {}).get("AckDt") or now_iso()
 
     record, _ = EInvoiceRecord.objects.update_or_create(
         invoice=invoice,
@@ -780,15 +900,99 @@ def register_einvoice(invoice_id, payload):
             "ack_no": ack_no,
             "ack_date": ack_date,
             "status": "REGISTERED",
-            "payload": data,
+            "payload": {**data, **({"gspResponse": live_response} if live_response else {})},
             "is_active": True,
         },
     )
     meta = dict(invoice.metadata or {})
-    meta["einvoice"] = {"irn": irn, "ackNo": ack_no, "ackDate": ack_date, "status": "REGISTERED"}
+    meta["einvoice"] = {
+        "irn": irn,
+        "ackNo": ack_no,
+        "ackDate": ack_date,
+        "status": "REGISTERED",
+        "source": "GSP_LIVE" if live_response else "MANUAL_OR_LOCAL",
+    }
     invoice.metadata = meta
     invoice.save(update_fields=["metadata", "updated_at"])
     return EInvoiceRecordSerializer(record).data
+
+
+def parse_bank_statement_csv_rows(csv_text):
+    import csv
+    import io
+    raw = str(csv_text or "").strip()
+    if not raw:
+        raise ValueError("CSV statement content is empty.")
+    reader = csv.DictReader(io.StringIO(raw))
+    parsed = []
+    for row in reader:
+        norm = {str(k or "").strip().lower(): (v or "").strip() for k, v in row.items()}
+        dt = norm.get("date") or norm.get("txn date") or norm.get("statement date") or _today_str()
+        ref = norm.get("reference") or norm.get("ref") or norm.get("utr") or norm.get("chq/ref no") or ""
+        desc = norm.get("description") or norm.get("narration") or norm.get("particulars") or "Bank entry"
+        amt = _to_dec(norm.get("amount") or 0)
+        debit = _to_dec(norm.get("debit") or norm.get("withdrawal") or (abs(amt) if amt < 0 else 0))
+        credit = _to_dec(norm.get("credit") or norm.get("deposit") or (amt if amt > 0 else 0))
+        if debit == 0 and credit == 0:
+            continue
+        parsed.append({
+            "statement_date": dt[:20],
+            "reference": ref[:120],
+            "description": desc[:300],
+            "debit": debit,
+            "credit": credit,
+        })
+    return parsed
+
+
+@transaction.atomic
+def import_bank_statement_csv(csv_text, bank_account="Primary Current Account"):
+    created = []
+    for row in parse_bank_statement_csv_rows(csv_text):
+        line = BankStatementLine.objects.create(
+            statement_date=row["statement_date"],
+            bank_account=bank_account,
+            reference=row["reference"],
+            description=row["description"],
+            debit=row["debit"],
+            credit=row["credit"],
+        )
+        created.append(line)
+    return {"importedCount": len(created), "lines": BankStatementLineSerializer(created, many=True).data}
+
+
+@transaction.atomic
+def auto_match_bank_lines():
+    unmatched = list(BankStatementLine.objects.active().filter(matched=False))
+    invoices = list(TaxInvoice.objects.active())
+    expenses = list(Expense.objects.active())
+    matched_count = 0
+    for line in unmatched:
+        if line.credit > 0:
+            match_inv = next(
+                (i for i in invoices if abs(Decimal(str(i.paid_amount or 0)) - line.credit) <= Decimal("1.00")
+                 or abs(Decimal(str(i.total_amount or 0)) - line.credit) <= Decimal("1.00")
+                 or (line.reference and line.reference.lower() in (i.invoice_number or "").lower())),
+                None,
+            )
+            if match_inv:
+                line.matched = True
+                line.matched_source_kind = "INVOICE"
+                line.matched_source_id = str(match_inv.pk)
+                line.save(update_fields=["matched", "matched_source_kind", "matched_source_id", "updated_at"])
+                matched_count += 1
+        elif line.debit > 0:
+            match_exp = next(
+                (e for e in expenses if abs(Decimal(str(e.amount or 0)) - line.debit) <= Decimal("1.00")),
+                None,
+            )
+            if match_exp:
+                line.matched = True
+                line.matched_source_kind = "EXPENSE"
+                line.matched_source_id = str(match_exp.pk)
+                line.save(update_fields=["matched", "matched_source_kind", "matched_source_id", "updated_at"])
+                matched_count += 1
+    return {"matchedCount": matched_count, "remainingUnmatched": BankStatementLine.objects.active().filter(matched=False).count()}
 
 
 def finance_summary():
@@ -830,41 +1034,64 @@ def finance_summary():
     trial_balance = []
     for row in balances.values():
         net = round(row["debit"] - row["credit"], 2)
-        trial_balance.append({**row, "netBalance": net})
+        trial_balance.append({
+            **row,
+            "type": row["accountType"],
+            "balance": net,
+            "netBalance": net,
+        })
 
     unmatched_lines = BankStatementLineSerializer([b for b in bank_lines if not b.matched], many=True).data
-    posted_keys = set(PostedFinanceSource.objects.values_list("source_kind", "source_id"))
+    posted_map = {
+        (row.source_kind, row.source_id): row.journal_entry.entry_number
+        for row in PostedFinanceSource.objects.select_related("journal_entry").all()
+    }
 
     linked_activity = []
     for inv in TaxInvoice.objects.active().order_by("-id")[:25]:
+        j_ref = posted_map.get(("invoice", str(inv.pk)), "")
         linked_activity.append({
             "kind": "invoice",
+            "sourceType": "INVOICE",
             "id": str(inv.pk),
+            "sourceId": str(inv.pk),
             "reference": inv.invoice_number,
             "date": inv.invoice_date,
+            "party": inv.customer_name,
             "amount": float(inv.total_amount),
             "description": f"Sales invoice for {inv.customer_name}",
-            "posted": ("invoice", str(inv.pk)) in posted_keys,
+            "posted": bool(j_ref),
+            "journalReference": j_ref,
         })
     for pur in PurchaseReceipt.objects.active().order_by("-id")[:25]:
+        j_ref = posted_map.get(("purchase", str(pur.pk)), "")
         linked_activity.append({
             "kind": "purchase",
+            "sourceType": "PURCHASE",
             "id": str(pur.pk),
+            "sourceId": str(pur.pk),
             "reference": pur.receipt_number,
             "date": pur.receipt_date,
+            "party": pur.supplier_name,
             "amount": float(pur.total_amount),
             "description": f"Purchase receipt from {pur.supplier_name}",
-            "posted": ("purchase", str(pur.pk)) in posted_keys,
+            "posted": bool(j_ref),
+            "journalReference": j_ref,
         })
     for exp in Expense.objects.active().order_by("-id")[:25]:
+        j_ref = posted_map.get(("expense", str(exp.pk)), "")
         linked_activity.append({
             "kind": "expense",
+            "sourceType": "EXPENSE",
             "id": str(exp.pk),
+            "sourceId": str(exp.pk),
             "reference": exp.title,
             "date": str(exp.expense_date),
+            "party": exp.paid_to or exp.category,
             "amount": float(exp.amount),
             "description": f"{exp.category}: {exp.paid_to}",
-            "posted": ("expense", str(exp.pk)) in posted_keys,
+            "posted": bool(j_ref),
+            "journalReference": j_ref,
         })
 
     return {

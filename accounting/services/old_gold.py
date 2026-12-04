@@ -133,6 +133,96 @@ def create_old_gold_voucher(body):
 
 
 @transaction.atomic
+def create_refining_batch(body):
+    from accounting.models import RefiningBatch
+    from accounting.serializers import RefiningBatchSerializer
+
+    data = dict(body or {})
+    voucher_ids = [str(v) for v in (data.get("sourceVoucherIds") or []) if str(v).strip()]
+    vouchers = list(OldGoldVoucher.objects.active().filter(pk__in=[int(v) for v in voucher_ids if v.isdigit()])) if voucher_ids else []
+
+    dust_g = n(data.get("workshopDustGrams"))
+    gross_in = n(data.get("grossInputGrams")) or (sum(float(v.total_net_weight) for v in vouchers) + dust_g)
+    expected_fine = n(data.get("expectedFineGrams")) or (sum(float(v.total_fine_gold) for v in vouchers) + round(dust_g * 0.75, 3))
+    returned_fine = n(data.get("returnedFineGrams"))
+    melting_loss = n(data.get("meltingLossGrams"))
+    if returned_fine > 0 and melting_loss == 0:
+        melting_loss = max(0.0, round(expected_fine - returned_fine, 3))
+
+    batch = RefiningBatch.objects.create(
+        batch_number=data.get("batchNumber") or make_code("REF"),
+        batch_date=data.get("batchDate") or date.today().isoformat(),
+        refinery_name=data.get("refineryName") or "Internal Tunch & Refinery",
+        source_voucher_ids=voucher_ids,
+        workshop_dust_grams=Decimal(str(round(dust_g, 3))),
+        gross_input_grams=Decimal(str(round(gross_in, 3))),
+        expected_fine_grams=Decimal(str(round(expected_fine, 3))),
+        returned_fine_grams=Decimal(str(round(returned_fine, 3))),
+        assay_purity_pct=Decimal(str(round(n(data.get("assayPurityPct")) or 99.9, 2))),
+        melting_loss_grams=Decimal(str(round(melting_loss, 3))),
+        refining_charges=Decimal(str(round(n(data.get("refiningCharges")), 2))),
+        status="ASSAYED" if returned_fine > 0 else "AT_REFINERY",
+        notes=data.get("notes") or "",
+    )
+    return RefiningBatchSerializer(batch).data
+
+
+@transaction.atomic
+def inward_refining_batch(batch_pk, body):
+    from accounting.models import Expense, RefiningBatch
+    from accounting.serializers import RefiningBatchSerializer
+
+    batch = RefiningBatch.objects.active().select_for_update().filter(pk=int(batch_pk)).first() if str(batch_pk).isdigit() else None
+    if not batch:
+        return None
+    if batch.status == "INWARDED":
+        raise ValueError("This refining batch has already been inwarded into Bullion Vault.")
+
+    data = dict(body or {})
+    returned_fine = Decimal(str(round(n(data.get("returnedFineGrams")) or float(batch.returned_fine_grams) or float(batch.expected_fine_grams), 3)))
+    if returned_fine <= 0:
+        raise ValueError("Returned fine gold weight must be greater than zero.")
+    assay_pct = Decimal(str(round(n(data.get("assayPurityPct")) or float(batch.assay_purity_pct) or 99.9, 2)))
+    charges = Decimal(str(round(n(data.get("refiningCharges")) or float(batch.refining_charges), 2)))
+    melting_loss = max(Decimal("0.000"), batch.expected_fine_grams - returned_fine)
+
+    rate = n(get_rates_dict().get("gold24k"))
+    bullion_no = data.get("bullionBatchNumber") or f"REFINED-{batch.batch_number}"
+    BullionStock.objects.create(
+        batch_number=bullion_no,
+        metal_type="24K Fine Gold Bar (999.0)",
+        purity_percentage=assay_pct,
+        weight_grams=returned_fine,
+        fine_weight_grams=returned_fine,
+        rate_per_gram=Decimal(str(round(rate, 2))),
+        total_purchase_cost=(returned_fine * Decimal(str(round(rate, 2)))).quantize(Decimal("0.01")),
+        entry_type="SCRAP_RECYCLED",
+        supplier_name=batch.refinery_name,
+        voucher_number=batch.batch_number,
+        location=data.get("location") or "Main Safe Vault",
+    )
+    if charges > 0:
+        Expense.objects.create(
+            title=f"Refinery & Assay Charges - {batch.batch_number}",
+            category="Misc",
+            amount=charges,
+            expense_date=date.today(),
+            payment_mode=data.get("paymentMode") or "Cash",
+            paid_to=batch.refinery_name,
+            notes=f"Refining charges for {returned_fine}g fine gold recovery",
+        )
+
+    batch.returned_fine_grams = returned_fine
+    batch.assay_purity_pct = assay_pct
+    batch.melting_loss_grams = melting_loss
+    batch.refining_charges = charges
+    batch.bullion_batch_number = bullion_no
+    batch.status = "INWARDED"
+    batch.save()
+    return RefiningBatchSerializer(batch).data
+
+
+@transaction.atomic
 def reverse_voucher(voucher_id):
     voucher = OldGoldVoucher.objects.active().filter(pk=int(voucher_id)).first() if str(voucher_id).isdigit() else None
     if voucher is None:
@@ -154,3 +244,93 @@ def reverse_voucher(voucher_id):
             order.save(update_fields=["old_gold_adjustment", "balance_due", "updated_at"])
 
     return OldGoldVoucherSerializer(voucher).data
+
+
+@transaction.atomic
+def create_refining_batch(body):
+    from accounting.models import RefiningBatch
+    from accounting.serializers import RefiningBatchSerializer
+
+    data = dict(body or {})
+    voucher_ids = [str(v) for v in (data.get("sourceVoucherIds") or []) if str(v).strip()]
+    vouchers = list(OldGoldVoucher.objects.active().filter(pk__in=[int(v) for v in voucher_ids if v.isdigit()])) if voucher_ids else []
+
+    dust_g = n(data.get("workshopDustGrams"))
+    gross_in = n(data.get("grossInputGrams")) or (sum(float(v.total_net_weight) for v in vouchers) + dust_g)
+    expected_fine = n(data.get("expectedFineGrams")) or (sum(float(v.total_fine_gold) for v in vouchers) + round(dust_g * 0.75, 3))
+    returned_fine = n(data.get("returnedFineGrams"))
+    melting_loss = n(data.get("meltingLossGrams"))
+    if returned_fine > 0 and melting_loss == 0:
+        melting_loss = max(0.0, round(expected_fine - returned_fine, 3))
+
+    batch = RefiningBatch.objects.create(
+        batch_number=data.get("batchNumber") or make_code("REF"),
+        batch_date=data.get("batchDate") or date.today().isoformat(),
+        refinery_name=data.get("refineryName") or "Internal Tunch & Refinery",
+        source_voucher_ids=voucher_ids,
+        workshop_dust_grams=Decimal(str(round(dust_g, 3))),
+        gross_input_grams=Decimal(str(round(gross_in, 3))),
+        expected_fine_grams=Decimal(str(round(expected_fine, 3))),
+        returned_fine_grams=Decimal(str(round(returned_fine, 3))),
+        assay_purity_pct=Decimal(str(round(n(data.get("assayPurityPct")) or 99.9, 2))),
+        melting_loss_grams=Decimal(str(round(melting_loss, 3))),
+        refining_charges=Decimal(str(round(n(data.get("refiningCharges")), 2))),
+        status="ASSAYED" if returned_fine > 0 else "AT_REFINERY",
+        notes=data.get("notes") or "",
+    )
+    return RefiningBatchSerializer(batch).data
+
+
+@transaction.atomic
+def inward_refining_batch(batch_pk, body):
+    from accounting.models import Expense, RefiningBatch
+    from accounting.serializers import RefiningBatchSerializer
+
+    batch = RefiningBatch.objects.active().select_for_update().filter(pk=int(batch_pk)).first() if str(batch_pk).isdigit() else None
+    if not batch:
+        return None
+    if batch.status == "INWARDED":
+        raise ValueError("This refining batch has already been inwarded into Bullion Vault.")
+
+    data = dict(body or {})
+    returned_fine = Decimal(str(round(n(data.get("returnedFineGrams")) or float(batch.returned_fine_grams) or float(batch.expected_fine_grams), 3)))
+    if returned_fine <= 0:
+        raise ValueError("Returned fine gold weight must be greater than zero.")
+    assay_pct = Decimal(str(round(n(data.get("assayPurityPct")) or float(batch.assay_purity_pct) or 99.9, 2)))
+    charges = Decimal(str(round(n(data.get("refiningCharges")) or float(batch.refining_charges), 2)))
+    melting_loss = max(Decimal("0.000"), batch.expected_fine_grams - returned_fine)
+
+    rate = n(get_rates_dict().get("gold24k"))
+    bullion_no = data.get("bullionBatchNumber") or f"REFINED-{batch.batch_number}"
+    BullionStock.objects.create(
+        batch_number=bullion_no,
+        metal_type="24K Fine Gold Bar (999.0)",
+        purity_percentage=assay_pct,
+        weight_grams=returned_fine,
+        fine_weight_grams=returned_fine,
+        rate_per_gram=Decimal(str(round(rate, 2))),
+        total_purchase_cost=(returned_fine * Decimal(str(round(rate, 2)))).quantize(Decimal("0.01")),
+        entry_type="SCRAP_RECYCLED",
+        supplier_name=batch.refinery_name,
+        voucher_number=batch.batch_number,
+        location=data.get("location") or "Main Safe Vault",
+    )
+    if charges > 0:
+        Expense.objects.create(
+            title=f"Refinery & Assay Charges - {batch.batch_number}",
+            category="Misc",
+            amount=charges,
+            expense_date=date.today(),
+            payment_mode=data.get("paymentMode") or "Cash",
+            paid_to=batch.refinery_name,
+            notes=f"Refining charges for {returned_fine}g fine gold recovery",
+        )
+
+    batch.returned_fine_grams = returned_fine
+    batch.assay_purity_pct = assay_pct
+    batch.melting_loss_grams = melting_loss
+    batch.refining_charges = charges
+    batch.bullion_batch_number = bullion_no
+    batch.status = "INWARDED"
+    batch.save()
+    return RefiningBatchSerializer(batch).data

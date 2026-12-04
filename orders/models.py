@@ -89,3 +89,41 @@ class JobCard(ActiveModel):
 
     def __str__(self):
         return f'JobCard #{self.job_card_number} ({self.status})'
+
+
+class CastingTree(ActiveModel):
+    tree_number = models.CharField(max_length=80, unique=True, db_index=True)
+    cast_date = models.CharField(max_length=20, db_index=True)
+    karigar_name = models.CharField(max_length=160, blank=True, default='')
+    purity = models.CharField(max_length=20, default='18K')
+    wax_tree_grams = models.DecimalField(max_digits=10, decimal_places=3, default=0)
+    gold_issued_grams = models.DecimalField(max_digits=10, decimal_places=3, default=0)
+    casted_tree_grams = models.DecimalField(max_digits=10, decimal_places=3, default=0)
+    pieces_recovered_grams = models.DecimalField(max_digits=10, decimal_places=3, default=0)
+    sprue_scrap_grams = models.DecimalField(max_digits=10, decimal_places=3, default=0)
+    casting_loss_grams = models.DecimalField(max_digits=10, decimal_places=3, default=0)
+    order_numbers = models.JSONField(default=list, blank=True)
+    status = models.CharField(max_length=30, default='WAXING', db_index=True)  # WAXING | INVESTED | CASTED | SEPARATED
+    notes = models.TextField(blank=True, default='')
+
+    class Meta:
+        ordering = ['-id']
+
+    def __str__(self):
+        return self.tree_number
+
+
+class WorkshopRecoveryEntry(ActiveModel):
+    recovery_number = models.CharField(max_length=80, unique=True, db_index=True)
+    recovery_date = models.CharField(max_length=20, db_index=True)
+    karigar_name = models.CharField(max_length=160, blank=True, default='')
+    recovery_type = models.CharField(max_length=40, default='FILING_GHAT')  # FILING_GHAT | POLISHING_DUST | SPRUE_BUTTON
+    gross_dust_grams = models.DecimalField(max_digits=10, decimal_places=3, default=0)
+    fine_gold_recovered_grams = models.DecimalField(max_digits=10, decimal_places=3, default=0)
+    notes = models.CharField(max_length=255, blank=True, default='')
+
+    class Meta:
+        ordering = ['-id']
+
+    def __str__(self):
+        return self.recovery_number

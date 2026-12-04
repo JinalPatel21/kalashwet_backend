@@ -215,10 +215,18 @@ class PartnerTransactionSerializer(serializers.ModelSerializer):
     def create(self, validated_data):
         validated_data.setdefault("tx_date", date.today().isoformat())
         validated_data.setdefault("status", "HELD")
+        extra = dict(validated_data.get("extra") or {})
+        extra.setdefault("voucherNo", f"PTX-{uuid4().hex[:6].upper()}")
+        validated_data["extra"] = extra
         return super().create(validated_data)
 
     def update(self, instance, validated_data):
         validated_data["extra"] = {**(instance.extra or {}), **(validated_data.pop("extra", {}) or {})}
+        if "partner_id" in validated_data and not validated_data.get("partner_name"):
+            from accounting.models import PartnerConfig
+            cfg = PartnerConfig.objects.filter(partner_id=validated_data["partner_id"]).first()
+            if cfg:
+                validated_data["partner_name"] = cfg.name
         return super().update(instance, validated_data)
 
     def to_representation(self, instance):
@@ -254,3 +262,32 @@ class RozmelEntrySerializer(serializers.Serializer):
             "description": raw.get("description") or "Rozmel entry",
             "notes": raw.get("notes") or "",
         }
+
+
+class RefiningBatchSerializer(serializers.ModelSerializer):
+    id = serializers.SerializerMethodField()
+    batchNumber = serializers.CharField(source="batch_number", required=False)
+    batchDate = serializers.CharField(source="batch_date", required=False)
+    refineryName = serializers.CharField(source="refinery_name", required=False, default="Internal Tunch & Refinery")
+    sourceVoucherIds = serializers.JSONField(source="source_voucher_ids", required=False, default=list)
+    workshopDustGrams = serializers.FloatField(source="workshop_dust_grams", required=False, default=0)
+    grossInputGrams = serializers.FloatField(source="gross_input_grams", required=False, default=0)
+    expectedFineGrams = serializers.FloatField(source="expected_fine_grams", required=False, default=0)
+    returnedFineGrams = serializers.FloatField(source="returned_fine_grams", required=False, default=0)
+    assayPurityPct = serializers.FloatField(source="assay_purity_pct", required=False, default=99.9)
+    meltingLossGrams = serializers.FloatField(source="melting_loss_grams", required=False, default=0)
+    refiningCharges = serializers.FloatField(source="refining_charges", required=False, default=0)
+    bullionBatchNumber = serializers.CharField(source="bullion_batch_number", required=False, allow_blank=True, default="")
+
+    class Meta:
+        from accounting.models import RefiningBatch
+        model = RefiningBatch
+        fields = [
+            "id", "batchNumber", "batchDate", "refineryName", "sourceVoucherIds",
+            "workshopDustGrams", "grossInputGrams", "expectedFineGrams", "returnedFineGrams",
+            "assayPurityPct", "meltingLossGrams", "refiningCharges", "status",
+            "bullionBatchNumber", "notes", "created_at",
+        ]
+
+    def get_id(self, obj):
+        return str(obj.pk)

@@ -14,6 +14,21 @@ def _num(val):
 
 def order_payload(instance):
     row = dict(instance.metadata or {})
+    workflow = dict(instance.workflow or {})
+    if "factoryData" not in workflow and isinstance(workflow.get("factoryIssue"), dict):
+        workflow["factoryData"] = dict(workflow["factoryIssue"])
+    if isinstance(workflow.get("factoryReceipt"), dict) and isinstance(workflow.get("factoryData"), dict):
+        workflow["factoryData"] = {**workflow["factoryData"], **workflow["factoryReceipt"]}
+    if "stockData" not in workflow and isinstance(workflow.get("stockInward"), dict):
+        workflow["stockData"] = dict(workflow["stockInward"])
+
+    existing_customer = row.get("customer") if isinstance(row.get("customer"), dict) else {}
+    customer = {
+        "name": instance.customer_name,
+        "phone": instance.customer_phone,
+        "email": instance.customer_email,
+        **existing_customer,
+    }
     row.update({
         "id": str(instance.pk),
         "orderNumber": instance.order_number,
@@ -22,6 +37,7 @@ def order_payload(instance):
         "customerName": instance.customer_name,
         "customerPhone": instance.customer_phone,
         "customerEmail": instance.customer_email,
+        "customer": customer,
         "designNumber": instance.design_number,
         "title": instance.title,
         "purity": instance.purity,
@@ -35,7 +51,7 @@ def order_payload(instance):
         "costAmount": float(instance.cost_amount),
         "items": instance.items or [],
         "payments": instance.payments or [],
-        **(instance.workflow or {}),
+        **workflow,
         "createdAt": row.get("createdAt") or instance.created_at.isoformat(),
         "updatedAt": instance.updated_at.isoformat(),
     })
@@ -54,13 +70,39 @@ def find_manufacturing_order(lookup):
 def save_manufacturing_order(data, instance=None):
     row = dict(data)
     order_number = str(row.get("orderNumber") or row.get("orderRef") or (instance.order_number if instance else make_code("KS-ORD")))
-    total = _num(row.get("totalAmount", row.get("total", row.get("finalAmount", instance.total_amount if instance else 0))))
-    paid = _num(row.get("paidAmount", instance.paid_amount if instance else 0))
+    total = _num(
+        row.get(
+            "totalAmount",
+            row.get(
+                "total",
+                row.get(
+                    "finalAmount",
+                    (row.get("financials") or {}).get("totalAmount")
+                    or (row.get("pricing") or {}).get("grandTotal")
+                    or (instance.total_amount if instance else 0),
+                ),
+            ),
+        )
+    )
+    paid = _num(
+        row.get(
+            "paidAmount",
+            row.get(
+                "advancePaid",
+                (row.get("financials") or {}).get("advancePaid")
+                or (row.get("pricing") or {}).get("advancePaid")
+                or (instance.paid_amount if instance else 0),
+            ),
+        )
+    )
     old_gold = _num(row.get("oldGoldAdjustment", instance.old_gold_adjustment if instance else 0))
     balance_due = _num(row.get("balanceDue", max(0.0, total - paid - old_gold)))
 
     customer = row.get("customer") if isinstance(row.get("customer"), dict) else {}
-    workflow_keys = ("factoryIssue", "factoryReceipt", "stockInward", "shipment", "deliveredAt", "invoiceId")
+    workflow_keys = (
+        "factoryData", "stockData", "deliveryData", "shippingData", "invoiceId", "invoiceNumber",
+        "factoryIssue", "factoryReceipt", "stockInward", "shipment", "deliveredAt",
+    )
     workflow = dict(instance.workflow or {}) if instance else {}
     for k in workflow_keys:
         if k in row:
@@ -139,3 +181,137 @@ def update_job_card_stage(identifier, payload):
     job.stages = stages
     job.save(update_fields=["stages", "current_stage_index", "updated_at"])
     return job
+
+
+def _purity_rate(purity, rates):
+    code = str(purity or "18K").upper()
+    for token, key, factor in (
+        ("24", "gold24k", 0.999),
+        ("22", "gold22k", 0.916),
+        ("18", "gold18k", 0.750),
+        ("14", "gold14k", 0.585),
+        ("10", "gold10k", 0.417),
+        ("9", "gold9k", 0.375),
+    ):
+        if token in code:
+            direct = _num((rates or {}).get(key))
+            if direct > 0:
+                return direct
+            base24 = _num((rates or {}).get("gold24k"))
+            return round(base24 * factor) if base24 > 0 else 0.0
+    return _num((rates or {}).get("gold18k")) or round(_num((rates or {}).get("gold24k")) * 0.75)
+
+
+def build_invoice_items_from_order(instance, taxable_total=0.0):
+    from core.services.rates import get_rates_dict
+    from core.services.settings import get_settings_data
+
+    rates = get_rates_dict()
+    settings_data = get_settings_data()
+    pricing_defaults = settings_data.get("pricing") or {}
+    hsn_default = (settings_data.get("tax") or {}).get("hsnCode") or "7113"
+
+    meta = dict(instance.metadata or {})
+    specs = dict(meta.get("specs") or {})
+    workflow = dict(instance.workflow or {})
+    factory_data = dict(workflow.get("factoryData") or workflow.get("factoryIssue") or {})
+    stock_data = dict(workflow.get("stockData") or workflow.get("stockInward") or {})
+
+    raw_items = list(instance.items or []) or [{}]
+    enriched = []
+    for idx, src in enumerate(raw_items):
+        it = dict(src or {})
+        purity = it.get("goldPurity") or it.get("purity") or factory_data.get("purity") or specs.get("purity") or instance.purity or "18K"
+        net_wt = _num(it.get("netWeightGrams") or factory_data.get("returnedGoldWeight") or specs.get("netWeightGrams"))
+        gross_wt = _num(it.get("grossWeightGrams") or factory_data.get("returnedGrossWeight") or specs.get("grossWeightGrams"))
+        dia_cts = _num(it.get("diamondCarats") or factory_data.get("diamondCarats") or specs.get("diamondCarats"))
+        if gross_wt <= 0 and net_wt > 0:
+            gross_wt = round(net_wt + dia_cts * 0.2, 3)
+
+        gold_rate = _num(it.get("goldRatePerGram") or specs.get("goldRatePerGram")) or _purity_rate(purity, rates)
+        gold_val = _num(it.get("goldValue")) or round(net_wt * gold_rate)
+
+        dia_items = factory_data.get("diamondItems") if idx == 0 else None
+        dia_breakdown = list(it.get("diamondBreakdown") or [])
+        if not dia_breakdown and isinstance(dia_items, list) and dia_items:
+            for d in dia_items:
+                d_cts = _num(d.get("carats"))
+                d_rate = _num(d.get("ratePerCarat") or pricing_defaults.get("invoiceMeleeDiamondPerCarat"))
+                dia_breakdown.append({
+                    "shape": d.get("shape") or "Round",
+                    "code": d.get("lotNumber") or d.get("diamondType") or "Round",
+                    "size": d.get("sieveSize") or "2.00MM",
+                    "pieces": int(_num(d.get("pieces")) or (1 if d_cts > 0 else 0)),
+                    "carats": d_cts,
+                    "rate": d_rate,
+                    "amount": _num(d.get("amount")) or round(d_cts * d_rate),
+                })
+
+        dia_pcs = int(_num(it.get("diamondPieces") or factory_data.get("diamondPieces") or sum(_num(d.get("pieces")) for d in dia_breakdown)))
+        if dia_pcs == 0 and dia_cts > 0:
+            dia_pcs = 1
+        dia_amt = _num(it.get("diamondValue")) or sum(_num(d.get("amount")) for d in dia_breakdown)
+        dia_rate = _num(it.get("diamondRatePerCarat")) or (round(dia_amt / dia_cts, 2) if dia_cts > 0 and dia_amt > 0 else _num(pricing_defaults.get("invoiceMeleeDiamondPerCarat")))
+        if dia_amt <= 0 and dia_cts > 0 and dia_rate > 0:
+            dia_amt = round(dia_cts * dia_rate, 2)
+        elif dia_cts > 0 and dia_amt > 0:
+            dia_rate = round(dia_amt / dia_cts, 2)
+
+        making_amt = _num(it.get("makingCharges")) or (_num(factory_data.get("goldMakingCharges")) + _num(factory_data.get("diamondSettingCharges")))
+        making_rate = _num(it.get("makingRatePerGram")) or _num(pricing_defaults.get("invoiceMakingRatePerGram"))
+        if making_amt <= 0 and net_wt > 0 and making_rate > 0:
+            making_amt = round(net_wt * making_rate, 2)
+        elif making_amt > 0 and net_wt > 0:
+            making_rate = round(making_amt / net_wt, 2)
+
+        computed_total = round(gold_val + dia_amt + making_amt, 2)
+        item_total = _num(it.get("totalAmount")) or _num(it.get("amount")) or (round(taxable_total, 2) if idx == 0 and taxable_total > 0 else computed_total)
+
+        # Keep component breakup mathematically consistent with the billed taxable line total.
+        if len(raw_items) == 1 and item_total > 0 and abs(computed_total - item_total) >= 0.5 and computed_total > 0:
+            scale = item_total / computed_total
+            gold_val = round(gold_val * scale, 2)
+            dia_amt = round(dia_amt * scale, 2)
+            making_amt = round(max(0.0, item_total - gold_val - dia_amt), 2)
+            if net_wt > 0:
+                gold_rate = round(gold_val / net_wt, 2)
+                making_rate = round(making_amt / net_wt, 2)
+            if dia_cts > 0 and dia_amt > 0:
+                dia_rate = round(dia_amt / dia_cts, 2)
+            for d_row in dia_breakdown:
+                d_row_cts = _num(d_row.get("carats"))
+                d_row_amt = round(_num(d_row.get("amount")) * scale, 2)
+                d_row["amount"] = d_row_amt
+                if d_row_cts > 0:
+                    d_row["rate"] = round(d_row_amt / d_row_cts, 2)
+            if len(dia_breakdown) == 1 and dia_amt > 0:
+                dia_breakdown[0]["amount"] = dia_amt
+                if _num(dia_breakdown[0].get("carats")) > 0:
+                    dia_breakdown[0]["rate"] = round(dia_amt / _num(dia_breakdown[0].get("carats")), 2)
+
+        enriched.append({
+            **it,
+            "id": it.get("id") or f"item-{idx + 1}",
+            "designNumber": it.get("designNumber") or instance.design_number or f"KS-{idx + 1}",
+            "sku": it.get("sku") or stock_data.get("sku") or instance.design_number or "",
+            "tagNumber": it.get("tagNumber") or stock_data.get("tagNumber") or "",
+            "description": it.get("description") or it.get("title") or instance.title or "Custom Fine Jewellery",
+            "category": it.get("category") or specs.get("category") or meta.get("category") or "Rings",
+            "metalColor": it.get("metalColor") or specs.get("color") or "Yellow Gold",
+            "ringSize": it.get("ringSize") or specs.get("ringSize") or "Standard",
+            "hsnCode": it.get("hsnCode") or hsn_default,
+            "goldPurity": purity,
+            "grossWeightGrams": gross_wt,
+            "netWeightGrams": net_wt,
+            "goldRatePerGram": gold_rate,
+            "goldValue": gold_val,
+            "diamondCarats": dia_cts,
+            "diamondPieces": dia_pcs,
+            "diamondRatePerCarat": dia_rate,
+            "diamondValue": dia_amt,
+            **({"diamondBreakdown": dia_breakdown} if dia_breakdown else {}),
+            "makingRatePerGram": making_rate,
+            "makingCharges": making_amt,
+            "totalAmount": item_total,
+        })
+    return enriched

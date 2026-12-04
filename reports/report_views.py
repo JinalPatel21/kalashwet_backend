@@ -1,7 +1,10 @@
 from core.base import ERPAPIView
 from reports.services.ca import (
+    ageing_report,
+    balance_sheet_report,
     ca_overview,
     ca_profit_loss_report,
+    cash_flow_report,
     gstr1_report,
     gstr3b_report,
     stock_register_report,
@@ -30,6 +33,9 @@ class CAView(ERPAPIView):
             "gstr3b": gstr3b_report,
             "stock_register": stock_register_report,
             "profit_loss": ca_profit_loss_report,
+            "ageing": ageing_report,
+            "balance_sheet": balance_sheet_report,
+            "cash_flow": cash_flow_report,
         }
         handler = handlers.get(self.action, ca_overview)
         return self.respond(handler(request.query_params))

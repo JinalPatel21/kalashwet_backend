@@ -8,9 +8,17 @@ from .views import (
     OrderListCreateView,
     UploadImageView,
 )
+from .workshop_views import (
+    CastingTreeDetailView,
+    CastingTreeListCreateView,
+    WorkshopRecoveryListCreateView,
+)
 
 erp_urlpatterns = [
     path('', ERPOrdersView.as_view()),
+    path('casting-trees', CastingTreeListCreateView.as_view()),
+    path('casting-trees/<str:pk>', CastingTreeDetailView.as_view()),
+    path('workshop-recovery', WorkshopRecoveryListCreateView.as_view()),
     path('upload-image', UploadImageView.as_view()),
     path('<str:pk>/status', ERPOrdersView.as_view(action='status')),
     path('<str:pk>/issue-factory', ERPOrdersView.as_view(action='issue-factory')),

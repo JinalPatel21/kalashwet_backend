@@ -2,13 +2,15 @@ from django.db.models import Sum
 from rest_framework.exceptions import NotFound
 from rest_framework.response import Response
 
-from accounting.models import BusinessLoan, Expense, OldGoldVoucher, PartnerTransaction
+from accounting.models import BusinessLoan, Expense, OldGoldVoucher, PartnerTransaction, RefiningBatch
 from accounting.serializers import (
     BusinessLoanSerializer, ExpenseSerializer, OldGoldVoucherSerializer,
-    PartnerConfigSerializer, PartnerTransactionSerializer, RozmelEntrySerializer,
+    PartnerConfigSerializer, PartnerTransactionSerializer, RefiningBatchSerializer, RozmelEntrySerializer,
 )
 from accounting.services.loans import num
-from accounting.services.old_gold import create_old_gold_voucher, reverse_voucher, summarize_vouchers
+from accounting.services.old_gold import (
+    create_old_gold_voucher, create_refining_batch, inward_refining_batch, reverse_voucher, summarize_vouchers,
+)
 from accounting.services.partners import (
     create_partner_transaction, get_partner_config_dict, partner_dashboard,
     save_partner_config, transfer_to_company,
@@ -29,6 +31,10 @@ class ExpensesView(ERPListCreateAPIView):
         category = self.request.query_params.get("category", "").strip()
         if category and category.upper() != "ALL":
             queryset = queryset.filter(category__iexact=category)
+        branch = self.request.query_params.get("branch", "").strip()
+        if branch and branch.upper() != "ALL":
+            from django.db.models import Q
+            queryset = queryset.filter(Q(title__icontains=branch) | Q(notes__icontains=branch) | Q(paid_to__icontains=branch))
         return queryset
 
     def get_serializer_context(self):
@@ -154,6 +160,28 @@ class OldGoldView(ERPAPIView):
         if not voucher:
             return self.error("Voucher not found.", 404)
         return self.respond(message="Old gold voucher deleted and its stock/ledger effects reversed.")
+
+
+class RefiningBatchView(ERPAPIView):
+    erp_module = "old_gold"
+    erp_permission_key = "OLD_GOLD"
+    action = ""
+
+    def get(self, request):
+        rows = RefiningBatchSerializer(RefiningBatch.objects.active(), many=True).data
+        return Response({"success": True, "count": len(rows), "data": rows})
+
+    def post(self, request, pk=None):
+        if self.action == "inward":
+            try:
+                batch = inward_refining_batch(pk, request.data)
+            except ValueError as exc:
+                return self.error(str(exc), 400)
+            if not batch:
+                return self.error("Refining batch not found.", 404)
+            return self.respond(batch, "Refined fine gold inwarded to Bullion Vault.")
+        batch = create_refining_batch(request.data)
+        return self.respond(batch, "Refining batch created.", status=201)
 
 
 class PartnersView(ERPAPIView):

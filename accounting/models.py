@@ -94,3 +94,26 @@ class PartnerTransaction(ActiveModel):
 
     def __str__(self):
         return f"{self.partner_name} - {self.tx_type} ({self.amount})"
+
+
+class RefiningBatch(ActiveModel):
+    batch_number = models.CharField(max_length=80, unique=True, db_index=True)
+    batch_date = models.CharField(max_length=20, db_index=True)
+    refinery_name = models.CharField(max_length=180, default="Internal Tunch & Refinery")
+    source_voucher_ids = models.JSONField(default=list, blank=True)
+    workshop_dust_grams = WeightField()
+    gross_input_grams = WeightField()
+    expected_fine_grams = WeightField()
+    returned_fine_grams = WeightField()
+    assay_purity_pct = models.DecimalField(max_digits=6, decimal_places=2, default=99.9)
+    melting_loss_grams = WeightField()
+    refining_charges = MoneyField()
+    status = models.CharField(max_length=30, default="AT_REFINERY", db_index=True)  # AT_REFINERY | ASSAYED | INWARDED
+    bullion_batch_number = models.CharField(max_length=80, blank=True, default="")
+    notes = models.TextField(blank=True, default="")
+
+    class Meta:
+        ordering = ["-id"]
+
+    def __str__(self):
+        return self.batch_number

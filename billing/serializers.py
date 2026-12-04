@@ -51,17 +51,39 @@ class TaxInvoiceSerializer(serializers.ModelSerializer):
     def to_internal_value(self, data):
         raw = dict(data.items()) if hasattr(data, "items") else dict(data)
         raw.pop("id", None)
+        if "grandTotal" in raw and "totalAmount" not in raw:
+            raw["totalAmount"] = raw["grandTotal"]
         if "finalAmount" in raw and "totalAmount" not in raw:
             raw["totalAmount"] = raw["finalAmount"]
         if "billNo" in raw and "invoiceNumber" not in raw:
             raw["invoiceNumber"] = raw["billNo"]
-        total = _num(raw.get("totalAmount", 0))
-        if total < 0:
-            raise serializers.ValidationError({"totalAmount": "Invoice total cannot be negative."})
-        raw["totalAmount"] = Decimal(str(total))
+        if "advancePaid" in raw and "paidAmount" not in raw:
+            raw["paidAmount"] = raw["advancePaid"]
+        if "invoiceDate" in raw and "date" not in raw:
+            raw["date"] = raw["invoiceDate"]
+        if isinstance(raw.get("customer"), dict):
+            cust = raw["customer"]
+            if cust.get("name") and "customerName" not in raw:
+                raw["customerName"] = cust["name"]
+            if cust.get("phone") and "customerPhone" not in raw:
+                raw["customerPhone"] = cust["phone"]
+            if cust.get("gstin") and "customerGstin" not in raw:
+                raw["customerGstin"] = "" if cust["gstin"] == "URP" else cust["gstin"]
+
+        if "totalAmount" in raw or not self.partial:
+            total = _num(raw.get("totalAmount", 0))
+            if total < 0:
+                raise serializers.ValidationError({"totalAmount": "Invoice total cannot be negative."})
+            raw["totalAmount"] = Decimal(str(total))
+        if "paidAmount" in raw:
+            raw["paidAmount"] = Decimal(str(max(0.0, _num(raw.get("paidAmount", 0)))))
+
         order_id = raw.pop("orderId", None)
+        nested_meta = raw.pop("metadata", None)
         known = set(self.Meta.fields) - {"id", "orderId", "createdAt"}
         metadata = {k: v for k, v in raw.items() if k not in known}
+        if isinstance(nested_meta, dict):
+            metadata = {**metadata, **nested_meta}
         validated = super().to_internal_value({k: v for k, v in raw.items() if k in known})
         if order_id and str(order_id).isdigit():
             from orders.models import ManufacturingOrder
@@ -73,13 +95,151 @@ class TaxInvoiceSerializer(serializers.ModelSerializer):
         return validated
 
     def create(self, validated_data):
-        validated_data.setdefault("invoice_number", f"INV-KW-{date.today():%Y%m%d}-{int(time()) % 10000:04d}")
+        from core.services.settings import get_settings_data
+        from crm.models import CustomerProfile, CustomerRateBooking, LoyaltyTransaction, SchemeEnrollment
+
+        meta = dict(validated_data.get("metadata") or {})
+        total = float(validated_data.get("total_amount") or 0)
+        paid = float(validated_data.get("paid_amount") or 0)
+        pay_mode = str(meta.get("paymentMode") or "").lower()
+
+        if "cash" in pay_mode and paid >= 200000:
+            raise serializers.ValidationError({
+                "paidAmount": "Income Tax Section 269ST prohibits cash receipts of ₹2,00,000 or more on a single invoice."
+            })
+
+        gstin = (validated_data.get("customer_gstin") or "").strip()
+        cust_pan = str(meta.get("customerPan") or (meta.get("customer") or {}).get("panNumber") or "").strip()
+        if total >= 200000 and not gstin and not cust_pan and meta.get("enforcePmlaPan"):
+            raise serializers.ValidationError({
+                "customerPan": "PMLA KYC requires Customer PAN or GSTIN for invoices of ₹2,00,000 or more."
+            })
+
+        tax_cfg = get_settings_data().get("tax") or {}
+        inv_prefix = str(tax_cfg.get("invoicePrefix") or "INV-KW").strip() or "INV-KW"
+        validated_data.setdefault("invoice_number", f"{inv_prefix}-{date.today():%Y%m%d}-{int(time()) % 10000:04d}")
         validated_data.setdefault("invoice_date", date.today().isoformat())
-        validated_data.setdefault("status", "UNPAID")
-        return super().create(validated_data)
+        computed_status = "PAID" if total > 0 and paid >= total else ("PARTIAL" if paid > 0 else "UNPAID")
+        validated_data.setdefault("payment_status", computed_status)
+        validated_data.setdefault("status", validated_data["payment_status"])
+        invoice = super().create(validated_data)
+
+        crm_id = meta.get("crmCustomerId")
+        applied_credits = Decimal("0.00")
+        if crm_id and str(crm_id).isdigit():
+            customer = CustomerProfile.objects.active().filter(pk=int(crm_id)).first()
+            if customer:
+                earned_pts = max(0, int(total // 100))
+                wallet_used = Decimal(str(max(0.0, float(meta.get("walletApplied") or 0))))
+                if wallet_used > 0 and customer.wallet_balance >= wallet_used:
+                    customer.wallet_balance -= wallet_used
+                    applied_credits += wallet_used
+                    LoyaltyTransaction.objects.create(
+                        customer=customer,
+                        tx_type="WALLET_DEBIT",
+                        points_delta=0,
+                        amount_delta=-wallet_used,
+                        tx_date=invoice.invoice_date,
+                        reference=invoice.invoice_number,
+                        notes=f"Wallet redeemed on invoice {invoice.invoice_number}",
+                    )
+                if earned_pts > 0:
+                    customer.loyalty_points += earned_pts
+                    LoyaltyTransaction.objects.create(
+                        customer=customer,
+                        tx_type="EARN",
+                        points_delta=earned_pts,
+                        amount_delta=Decimal("0.00"),
+                        tx_date=invoice.invoice_date,
+                        reference=invoice.invoice_number,
+                        notes=f"Points earned on invoice {invoice.invoice_number}",
+                    )
+                if cust_pan and not customer.pan_number:
+                    customer.pan_number = cust_pan
+                customer.save(update_fields=["loyalty_points", "wallet_balance", "pan_number", "updated_at"])
+
+        scheme_id = meta.get("schemeEnrollmentId")
+        if scheme_id and str(scheme_id).isdigit():
+            enrollment = SchemeEnrollment.objects.active().filter(pk=int(scheme_id)).first()
+            if enrollment and enrollment.status != "REDEEMED":
+                scheme_credit = Decimal(str(enrollment.total_paid_amount or 0)) + Decimal(str(enrollment.bonus_amount or 0))
+                meta["schemeCreditApplied"] = float(scheme_credit)
+                applied_credits += scheme_credit
+                enrollment.status = "REDEEMED"
+                enrollment.redeemed_invoice_id = invoice.invoice_number
+                enrollment.save(update_fields=["status", "redeemed_invoice_id", "updated_at"])
+
+        booking_id = meta.get("rateBookingId")
+        if booking_id and str(booking_id).isdigit():
+            booking = CustomerRateBooking.objects.active().filter(pk=int(booking_id)).first()
+            if booking and booking.status == "ACTIVE":
+                rb_credit = Decimal(str(booking.advance_amount or 0))
+                meta["rateBookingAdvanceApplied"] = float(rb_credit)
+                applied_credits += rb_credit
+                booking.status = "SETTLED"
+                booking.settled_invoice_id = invoice.invoice_number
+                booking.save(update_fields=["status", "settled_invoice_id", "updated_at"])
+
+        old_gold_id = meta.get("oldGoldVoucherId")
+        if old_gold_id and str(old_gold_id).isdigit():
+            from accounting.models import OldGoldVoucher
+            voucher = OldGoldVoucher.objects.active().filter(pk=int(old_gold_id)).first()
+            if voucher and voucher.settlement_type != "INVOICE_ADJUSTED":
+                og_credit = Decimal(str(voucher.total_valuation_amount or 0))
+                meta["oldGoldApplied"] = float(og_credit)
+                applied_credits += og_credit
+                voucher.settlement_type = "INVOICE_ADJUSTED"
+                voucher.related_order_number = invoice.invoice_number
+                voucher.save(update_fields=["settlement_type", "related_order_number", "updated_at"])
+
+        if applied_credits > 0 or meta:
+            if meta.get("autoApplyLinkedCredits") and applied_credits > 0:
+                new_paid = min(invoice.total_amount, invoice.paid_amount + applied_credits)
+                invoice.paid_amount = new_paid
+                new_status = "PAID" if invoice.total_amount > 0 and new_paid >= invoice.total_amount else ("PARTIAL" if new_paid > 0 else "UNPAID")
+                invoice.payment_status = new_status
+                invoice.status = new_status
+                meta["advancePaid"] = float(new_paid)
+                meta["balanceDue"] = float(max(Decimal("0.00"), invoice.total_amount - new_paid))
+            meta["linkedCreditTotal"] = float(applied_credits)
+            invoice.metadata = meta
+            invoice.save(update_fields=["paid_amount", "payment_status", "status", "metadata", "updated_at"])
+
+        if meta.get("autoNotify") and (invoice.customer_phone or (meta.get("customer") or {}).get("email")):
+            try:
+                from crm.services import dispatch_notification
+                cust_obj = meta.get("customer") or {}
+                channel = "WHATSAPP" if invoice.customer_phone else "EMAIL"
+                contact = invoice.customer_phone or cust_obj.get("email")
+                dispatch_notification({
+                    "channel": channel,
+                    "recipientName": invoice.customer_name or "Valued Client",
+                    "recipientContact": contact,
+                    "triggerEvent": "INVOICE_ISSUED",
+                    "reference": invoice.invoice_number,
+                    "amount": float(invoice.total_amount or 0),
+                    "subject": f"Tax Invoice {invoice.invoice_number}",
+                    "messageBody": f"Namaste {invoice.customer_name or 'Valued Client'}, thank you for your purchase! Invoice {invoice.invoice_number} for Rs.{float(invoice.total_amount or 0):,.0f} has been generated.",
+                })
+            except Exception:
+                pass
+
+        return invoice
 
     def update(self, instance, validated_data):
-        validated_data["metadata"] = {**(instance.metadata or {}), **(validated_data.pop("metadata", {}) or {})}
+        meta = {**(instance.metadata or {}), **(validated_data.pop("metadata", {}) or {})}
+        total = float(validated_data.get("total_amount", instance.total_amount) or 0)
+        paid = float(validated_data.get("paid_amount", instance.paid_amount) or 0)
+        if "paid_amount" in validated_data or "total_amount" in validated_data:
+            computed = "PAID" if total > 0 and paid >= total else ("PARTIAL" if paid > 0 else "UNPAID")
+            validated_data.setdefault("payment_status", computed)
+            validated_data.setdefault("status", validated_data["payment_status"])
+            meta["balanceDue"] = round(max(0.0, total - paid), 2)
+        if "total_amount" in validated_data:
+            meta["grandTotal"] = total
+        if "paid_amount" in validated_data:
+            meta["advancePaid"] = paid
+        validated_data["metadata"] = meta
         return super().update(instance, validated_data)
 
     def to_representation(self, instance):
@@ -87,7 +247,42 @@ class TaxInvoiceSerializer(serializers.ModelSerializer):
         for k in ("subtotal", "taxableAmount", "gstRate", "gstAmount", "totalAmount", "paidAmount", "refundedAmount"):
             data[k] = float(data[k] or 0)
         data["id"] = str(instance.pk)
-        return {**(instance.metadata or {}), **data}
+        meta = dict(instance.metadata or {})
+        merged = {**meta, **data}
+        existing_customer = dict(meta.get("customer") or {}) if isinstance(meta.get("customer"), dict) else {}
+        gstin = existing_customer.get("gstin") or instance.customer_gstin or "URP"
+        merged["customer"] = {
+            "name": instance.customer_name,
+            "phone": instance.customer_phone,
+            "gstin": gstin,
+            "partyType": "B2B" if gstin and gstin != "URP" else "B2C",
+            **existing_customer,
+        }
+        merged.setdefault("invoiceDate", instance.invoice_date)
+        merged["grandTotal"] = merged.get("grandTotal") if merged.get("grandTotal") not in (None, 0) else data["totalAmount"]
+        merged["advancePaid"] = merged.get("advancePaid") if merged.get("advancePaid") is not None else data["paidAmount"]
+        merged["balanceDue"] = round(max(0.0, float(merged["grandTotal"] or 0) - float(merged["advancePaid"] or 0)), 2)
+        merged.setdefault("hsnCode", "7113")
+        gst_rate = float(data.get("gstRate") or 0)
+        gst_amt = float(data.get("gstAmount") or 0)
+        is_inter = merged.get("supplyType") == "INTER_STATE"
+        if is_inter:
+            merged.setdefault("igstRate", gst_rate)
+            merged.setdefault("igstAmount", gst_amt)
+            merged.setdefault("cgstRate", 0.0)
+            merged.setdefault("sgstRate", 0.0)
+            merged.setdefault("cgstAmount", 0.0)
+            merged.setdefault("sgstAmount", 0.0)
+        else:
+            half_rate = round(gst_rate / 2.0, 2)
+            cgst = round(gst_amt / 2.0, 2)
+            sgst = round(gst_amt - cgst, 2)
+            merged.setdefault("cgstRate", half_rate)
+            merged.setdefault("sgstRate", half_rate)
+            merged.setdefault("cgstAmount", cgst)
+            merged.setdefault("sgstAmount", sgst)
+            merged.setdefault("igstAmount", 0.0)
+        return merged
 
 
 class QuotationSerializer(serializers.ModelSerializer):

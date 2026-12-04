@@ -3,12 +3,16 @@ from core.views import (
     AccessCatalogView,
     AccessControlView,
     AccessMeView,
+    AccessSyncRolesView,
     LiveRatesView,
     RatesView,
     SettingsOptionView,
+    SettingsResetView,
     SettingsView,
     SystemAuditView,
+    SystemBackupScheduleView,
     SystemBackupView,
+    SystemFinancialYearCloseView,
     SystemResetView,
     SystemRestoreView,
 )
@@ -18,11 +22,13 @@ access_urlpatterns = [
     path("me", AccessMeView.as_view(), name="access-me"),
     path("catalog", AccessCatalogView.as_view(), name="access-catalog"),
     path("roles", AccessControlView.as_view(), name="access-roles"),
+    path("sync-modules", AccessSyncRolesView.as_view(), name="access-sync-modules"),
     path("control", AccessControlView.as_view(), name="access-control-alias"),
 ]
 
 settings_urlpatterns = [
     path("", SettingsView.as_view(), name="erp-settings"),
+    path("reset", SettingsResetView.as_view(), name="erp-settings-reset"),
     path("options", SettingsOptionView.as_view(), name="erp-settings-option-add"),
     path("<str:category>/<str:option_type>", SettingsOptionView.as_view(), name="erp-settings-option"),
     path(
@@ -40,6 +46,9 @@ rates_urlpatterns = [
 system_urlpatterns = [
     path("audit", SystemAuditView.as_view(), name="erp-system-audit"),
     path("backup", SystemBackupView.as_view(), name="erp-system-backup"),
+    path("backup-schedule", SystemBackupScheduleView.as_view(), name="erp-system-backup-schedule"),
+    path("fy-close", SystemFinancialYearCloseView.as_view(), name="erp-system-fy-close"),
     path("restore", SystemRestoreView.as_view(), name="erp-system-restore"),
     path("reset-transactions", SystemResetView.as_view(), name="erp-system-reset"),
+    path("reset-all-data", SystemResetView.as_view(), name="erp-system-reset-all-data"),
 ]

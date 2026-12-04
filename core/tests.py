@@ -134,3 +134,126 @@ class CorePureLogicTests(SimpleTestCase):
         self.assertEqual(cat_response.status_code, 200)
         self.assertIn("modules", cat_response.data)
         self.assertIn("roleLevels", cat_response.data)
+
+    def test_non_superuser_cannot_mutate_master_roles(self):
+        from unittest.mock import MagicMock, patch
+        from rest_framework.test import APIRequestFactory, force_authenticate
+        from core.views import SettingsOptionView
+
+        class StaffUser:
+            pk = 2
+            email = "manager@kalashwet.com"
+            is_authenticated = True
+            is_staff = True
+            is_superuser = False
+
+        fake_assignment = MagicMock()
+        fake_assignment.role.permissions = {"ERP_SETTINGS": {"view": True, "manage": True}}
+        fake_qs = MagicMock()
+        fake_qs.filter.return_value.first.return_value = fake_assignment
+
+        factory = APIRequestFactory()
+        request = factory.post("/v1/settings/access/roles", {"name": "Fake Role", "rank": 10}, format="json")
+        force_authenticate(request, user=StaffUser())
+        with patch("core.models.ERPRoleAssignment.objects.select_related", return_value=fake_qs):
+            response = SettingsOptionView.as_view()(request, category="access", option_type="roles")
+        self.assertEqual(response.status_code, 403)
+
+    def test_dynamic_settings_branches_and_option_mutations(self):
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        from core.services.settings import CREATABLE_LISTS, _apply_dynamic_defaults, get_settings_data
+
+        fake_record = SimpleNamespace(data={"jewellery": {"categories": ["Rings", "Bangles"]}}, gst_rate=3)
+        with (
+            patch("core.services.settings.get_settings_record", return_value=fake_record),
+            patch("core.services.settings._master_roles_payload", return_value=[{"id": "mgr", "key": "mgr", "name": "Manager", "label": "Manager", "rank": 10}]),
+        ):
+            data = get_settings_data()
+
+        for section, keys in (
+            ("operations", ("paymentModes", "expenseCategories", "partyTypes", "courierPartners", "rozmelInwardCategories", "rozmelOutwardCategories")),
+            ("billing", ("stateOptions", "otherChargePresets")),
+            ("oldGold", ("purityPresets", "idProofTypes")),
+            ("inventory", ("statusOptions", "bullionTypes", "locations")),
+        ):
+            self.assertIn(section, data)
+            for key in keys:
+                self.assertTrue(data[section].get(key), f"Expected non-empty {section}.{key}")
+
+        self.assertEqual(data["jewellery"]["erpCategories"], ["Rings", "Bangles"])
+        self.assertIn(("operations", "paymentModes"), CREATABLE_LISTS)
+        self.assertIn(("operations", "courierPartners"), CREATABLE_LISTS)
+        self.assertIn(("inventory", "bullionTypes"), CREATABLE_LISTS)
+        seeded = _apply_dynamic_defaults({})
+        self.assertTrue(seeded["operations"]["paymentModes"])
+
+    def test_system_reset_routes_and_backup_unwrap(self):
+        from core.services.system import TRANSACTIONAL_RESET_MODELS, _unwrap_backup_data
+        from designs.models import CustomDesignRequest
+        from inventory.models import DiamondLot, StoneAssortmentLog
+        from karigar.models import PartyAccount, PartyLedgerEntry
+        from orders.models import ManufacturingOrder
+        from billing.models import TaxInvoice
+
+        self.assertEqual(resolve("/v1/system/reset-all-data").view_name, "erp-system:erp-system-reset-all-data")
+        self.assertEqual(resolve("/v1/system/reset-transactions").view_name, "erp-system:erp-system-reset")
+
+        inner = {"orders": [{"pk": 1}]}
+        self.assertEqual(_unwrap_backup_data({"data": inner}), inner)
+        self.assertEqual(_unwrap_backup_data({"backupData": {"data": inner}}), inner)
+        self.assertEqual(_unwrap_backup_data({"backupData": {"success": True, "data": {"data": inner}}}), inner)
+        self.assertIsNone(_unwrap_backup_data({"invalid": True}))
+
+        # Child tables must precede PROTECT/SET_NULL parent tables in reset order
+        self.assertLess(TRANSACTIONAL_RESET_MODELS.index(StoneAssortmentLog), TRANSACTIONAL_RESET_MODELS.index(DiamondLot))
+        self.assertLess(TRANSACTIONAL_RESET_MODELS.index(PartyLedgerEntry), TRANSACTIONAL_RESET_MODELS.index(PartyAccount))
+        self.assertLess(TRANSACTIONAL_RESET_MODELS.index(TaxInvoice), TRANSACTIONAL_RESET_MODELS.index(ManufacturingOrder))
+        self.assertIn(CustomDesignRequest, TRANSACTIONAL_RESET_MODELS)
+
+        from kalashwet_backend.setting.debugtoolbar import DEBUG_TOOLBAR_CONFIG, show_toolbar
+
+        rf = RequestFactory()
+        with override_settings(DEBUG=True):
+            self.assertFalse(show_toolbar(rf.get("/v1/system/backup")))
+            self.assertTrue(show_toolbar(rf.get("/admin/")))
+        self.assertFalse(DEBUG_TOOLBAR_CONFIG.get("PRETTIFY_SQL"))
+
+    def test_save_live_rates_preserves_manual_benchmark(self):
+        from decimal import Decimal
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        from core.services.rates import save_live_rates
+
+        fake_record = SimpleNamespace(
+            gold_24k=Decimal("13000.00"),
+            gold_22k=Decimal("11960.00"),
+            gold_18k=Decimal("9880.00"),
+            gold_14k=Decimal("7670.00"),
+            gold_10k=Decimal("5460.00"),
+            silver=Decimal("160.00"),
+            moissanite_per_carat=Decimal("4500.00"),
+            lab_grown_per_carat=Decimal("15000.00"),
+            natural_diamond_per_carat=Decimal("45000.00"),
+            source="manual",
+            source_row="",
+            provider_rates={},
+            extra_rates={"gold9k": 4940.0},
+            last_updated=None,
+            save=lambda: None,
+        )
+        parsed = {
+            "gold24k": 13166,
+            "silver": 163.26,
+            "providerRates": {"gold999Today": {"bid": 131660}},
+            "sourceRow": "GOLD 999 131660",
+        }
+        raw_save_live = getattr(save_live_rates, "__wrapped__", save_live_rates)
+        with patch("core.services.rates.get_rates_record", return_value=fake_record):
+            result = raw_save_live(parsed)
+
+        self.assertEqual(result["gold24k"], 13000.0)
+        self.assertEqual(result["silver"], 160.0)
+        self.assertEqual(result["source"], "manual")
+        self.assertEqual(result["marketFeed"]["gold24k"], 13166)
+        self.assertEqual(result["marketFeed"]["silver"], 163.26)

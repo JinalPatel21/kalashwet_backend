@@ -105,3 +105,46 @@ class InventoryCountSession(ActiveModel):
 
     def __str__(self):
         return f"{self.session_code} ({self.status})"
+
+
+class DiamondCertificate(ActiveModel):
+    cert_number = models.CharField(max_length=80, unique=True, db_index=True)
+    lab = models.CharField(max_length=30, default="IGI", db_index=True)
+    stone_type = models.CharField(max_length=60, default="Lab-Grown Diamond")
+    shape = models.CharField(max_length=60, default="Round Brilliant")
+    carat = models.DecimalField(max_digits=10, decimal_places=3, default=0)
+    color = models.CharField(max_length=20, blank=True, default="")
+    clarity = models.CharField(max_length=20, blank=True, default="")
+    cut_grade = models.CharField(max_length=30, blank=True, default="Excellent")
+    polish = models.CharField(max_length=30, blank=True, default="Excellent")
+    symmetry = models.CharField(max_length=30, blank=True, default="Excellent")
+    fluorescence = models.CharField(max_length=30, blank=True, default="None")
+    laser_inscription = models.CharField(max_length=120, blank=True, default="")
+    rap_price_usd = MoneyField()
+    discount_pct = models.DecimalField(max_digits=6, decimal_places=2, default=0)
+    final_price_inr = MoneyField()
+    diamond_lot_id = models.CharField(max_length=80, blank=True, default="")
+    jewellery_sku = models.CharField(max_length=120, blank=True, default="")
+    cert_url = models.CharField(max_length=500, blank=True, default="")
+    status = models.CharField(max_length=30, default="IN_STOCK", db_index=True)
+    notes = models.TextField(blank=True, default="")
+
+    class Meta:
+        ordering = ["-id"]
+
+
+class StoneAssortmentLog(ActiveModel):
+    assortment_number = models.CharField(max_length=80, unique=True, db_index=True)
+    assortment_date = models.CharField(max_length=20, db_index=True)
+    action_type = models.CharField(max_length=30, default="SPLIT_PARCEL")  # SPLIT_PARCEL | MERGE_PACKETS | SIEVE_SORT
+    source_lot = models.ForeignKey(DiamondLot, on_delete=models.PROTECT, related_name="source_assortments")
+    target_lot = models.ForeignKey(DiamondLot, null=True, blank=True, on_delete=models.SET_NULL, related_name="target_assortments")
+    source_carats = models.DecimalField(max_digits=10, decimal_places=3, default=0)
+    source_pieces = models.PositiveIntegerField(default=0)
+    output_carats = models.DecimalField(max_digits=10, decimal_places=3, default=0)
+    output_pieces = models.PositiveIntegerField(default=0)
+    loss_carats = models.DecimalField(max_digits=10, decimal_places=3, default=0)
+    notes = models.CharField(max_length=255, blank=True, default="")
+
+    class Meta:
+        ordering = ["-id"]

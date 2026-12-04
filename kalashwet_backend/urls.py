@@ -57,6 +57,7 @@ urlpatterns = [
     re_path(r'^v1/dashboard/?', include((dashboard_urlpatterns, 'erp-dashboard'))),
     re_path(r'^v1/ca/?', include((ca_urlpatterns, 'erp-ca'))),
     re_path(r'^v1/profit-loss/?', include((profit_loss_urlpatterns, 'erp-profit-loss'))),
+    re_path(r'^v1/crm/?', include(('crm.urls', 'erp-crm'))),
 ]
 
 if settings.DEBUG:

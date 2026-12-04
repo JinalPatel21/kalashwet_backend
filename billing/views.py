@@ -13,7 +13,12 @@ class BillingView(ERPListCreateAPIView):
     serializer_class = TaxInvoiceSerializer
 
     def get_queryset(self):
-        return TaxInvoice.objects.active()
+        from django.db.models import Q
+        qs = TaxInvoice.objects.active()
+        branch = (self.request.query_params.get("branch") or "").strip()
+        if branch and branch.upper() != "ALL":
+            qs = qs.filter(Q(metadata__branchId=branch) | Q(metadata__branchName__icontains=branch))
+        return qs
 
     def list(self, request, *args, **kwargs):
         rows = self.get_serializer(self.get_queryset(), many=True).data
@@ -139,3 +144,55 @@ class QuotationConversionView(ERPAPIView):
             "order": order,
             "data": order,
         }, status=201)
+
+
+class StorefrontToInvoiceView(ERPAPIView):
+    erp_module = "billing"
+    erp_permission_key = "BILLING"
+
+    def post(self, request, pk):
+        from orders.models import Order
+        from core.base import make_code
+        order = Order.objects.filter(pk=int(pk)).first() if str(pk).isdigit() else Order.objects.filter(number=str(pk)).first()
+        if not order:
+            return self.error("Storefront order not found.", 404)
+        existing = TaxInvoice.objects.active().filter(order_number=order.number).first()
+        if existing:
+            return self.respond(TaxInvoiceSerializer(existing).data, f"Invoice {existing.invoice_number} already exists.")
+
+        addr = order.shipping_address or {}
+        inv_items = [
+            {
+                "description": it.get("name") or "Jewellery Item",
+                "goldPurity": it.get("purity") or "18K",
+                "metalColor": it.get("metal") or "Yellow Gold",
+                "size": it.get("size") or "",
+                "totalAmount": float(it.get("unit_price") or 0) * int(it.get("quantity") or 1),
+                "hsnCode": "7113",
+            }
+            for it in (order.items or [])
+        ]
+        is_paid = str(order.payment_method).lower() != "cod" or order.status == "delivered"
+        payload = {
+            "invoiceNumber": make_code("INV-WEB"),
+            "orderNumber": order.number,
+            "customerName": addr.get("full_name") or addr.get("name") or (order.user.name if order.user else "Online Client"),
+            "customerPhone": addr.get("phone") or (order.user.phone if order.user else ""),
+            "totalAmount": float(order.total or 0),
+            "subtotal": float(order.subtotal or order.total or 0),
+            "advancePaid": float(order.total or 0) if is_paid else 0,
+            "paymentMode": "Razorpay Online" if str(order.payment_method).lower() == "razorpay" else "COD",
+            "items": inv_items,
+            "customer": {
+                "name": addr.get("full_name") or addr.get("name") or "Online Client",
+                "phone": addr.get("phone") or "",
+                "address": ", ".join(filter(None, [addr.get("line1"), addr.get("city"), addr.get("state"), addr.get("pincode")])),
+                "partyType": "B2C",
+                "gstin": "URP",
+            },
+            "sourceStorefrontOrderId": str(order.pk),
+        }
+        serializer = TaxInvoiceSerializer(data=payload)
+        serializer.is_valid(raise_exception=True)
+        invoice = serializer.save()
+        return self.respond(TaxInvoiceSerializer(invoice).data, f"Converted storefront order #{order.number} to Tax Invoice.", 201)

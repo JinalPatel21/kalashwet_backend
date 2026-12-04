@@ -2,9 +2,11 @@ from rest_framework.response import Response
 
 from core.base import ERPAPIView
 from operations.services import (
+    auto_match_bank_lines,
     create_operations_resource,
     delete_operations_resource,
     finance_summary,
+    import_bank_statement_csv,
     list_operations_resource,
     operations_desk,
     post_finance_source,
@@ -36,6 +38,17 @@ class OperationsView(ERPAPIView):
         return Response({"success": True, "count": len(rows), "data": rows})
 
     def post(self, request, pk=None, category=None, invoice_id=None, kind=None, source_id=None):
+        if self.action == "bank_import_csv":
+            try:
+                res = import_bank_statement_csv(request.data.get("csv"), bank_account=request.data.get("bankAccount") or "Primary Current Account")
+            except ValueError as exc:
+                return self.error(str(exc), status=400)
+            return self.respond(res, f"Imported {res['importedCount']} bank statement line(s).", status=201)
+
+        if self.action == "bank_auto_match":
+            res = auto_match_bank_lines()
+            return self.respond(res, f"Auto-reconciled {res['matchedCount']} bank line(s).")
+
         if self.action == "einvoice_register":
             record = register_einvoice(invoice_id, request.data)
             if not record:

@@ -18,35 +18,103 @@ def n(value):
 
 
 def _party_ledger_qs(party):
-    return PartyLedgerEntry.objects.active().filter(
-        Q(party=party) | Q(party_name__iexact=party.name.strip())
-    )
+    q = Q(party=party) | Q(party_name__iexact=(party.name or "").strip())
+    if (party.firm_name or "").strip():
+        q |= Q(party_name__iexact=party.firm_name.strip())
+    return PartyLedgerEntry.objects.active().filter(q)
 
 
 def balance_for_party(party):
     entries = list(_party_ledger_qs(party).values(
         "transaction_type", "gold_weight_grams", "diamond_carats", "diamond_pieces", "amount"
     ))
+    is_customer = str(getattr(party, "party_type", "") or "").upper() == "CUSTOMER"
 
-    def net(field):
+    def net(field, debit_positive=True):
+        if debit_positive:
+            return sum(float(row[field] or 0) * (-1 if row["transaction_type"] == "CREDIT" else 1) for row in entries)
         return sum(float(row[field] or 0) * (1 if row["transaction_type"] == "CREDIT" else -1) for row in entries)
 
     return {
-        "gold": round(net("gold_weight_grams"), 3),
-        "diaCts": round(net("diamond_carats"), 3),
-        "diaPcs": int(net("diamond_pieces")),
-        "cash": round(net("amount"), 2),
+        "gold": round(net("gold_weight_grams", debit_positive=not is_customer), 3),
+        "diaCts": round(net("diamond_carats", debit_positive=not is_customer), 3),
+        "diaPcs": int(net("diamond_pieces", debit_positive=not is_customer)),
+        "cash": round(net("amount", debit_positive=not is_customer), 2),
+    }
+
+
+def _customer_orders_and_invoices(party):
+    from billing.models import TaxInvoice
+    from orders.models import ManufacturingOrder
+
+    name_q = Q(customer_name__iexact=(party.name or "").strip())
+    if (party.firm_name or "").strip():
+        name_q |= Q(customer_name__iexact=party.firm_name.strip())
+    if (party.phone or "").strip():
+        name_q |= Q(customer_phone=(party.phone or "").strip())
+
+    orders_qs = list(ManufacturingOrder.objects.active().filter(name_q))
+    invoices_qs = list(TaxInvoice.objects.active().filter(name_q))
+    return orders_qs, invoices_qs
+
+
+def _customer_summary(party, ledgers=None, orders_qs=None, invoices_qs=None):
+    if orders_qs is None or invoices_qs is None:
+        orders_qs, invoices_qs = _customer_orders_and_invoices(party)
+    if ledgers is None:
+        ledgers = list(_party_ledger_qs(party))
+
+    invoice_order_nos = {
+        (inv.order_number or "").strip().upper()
+        for inv in invoices_qs
+        if (inv.order_number or "").strip()
+    }
+    uninvoiced_orders = [
+        o for o in orders_qs
+        if (o.order_number or "").strip().upper() not in invoice_order_nos
+    ]
+
+    delivered_statuses = {"DELIVERED", "COMPLETED_INVOICED", "SHIPPED"}
+    delivered_count = sum(1 for o in orders_qs if str(o.status or "").upper() in delivered_statuses)
+
+    total_order_value = round(
+        sum(float(inv.total_amount or 0) for inv in invoices_qs)
+        + sum(float(o.total_amount or 0) for o in uninvoiced_orders),
+        2,
+    )
+    paid_from_docs = round(
+        sum(float(inv.paid_amount or 0) for inv in invoices_qs)
+        + sum(float(o.paid_amount or 0) for o in uninvoiced_orders),
+        2,
+    )
+    credit_ledger_cash = round(
+        sum(float(e.amount or 0) for e in ledgers if str(e.transaction_type or "").upper() == "CREDIT"),
+        2,
+    )
+    total_advance_paid = round(max(paid_from_docs, credit_ledger_cash), 2)
+    total_balance_due = round(max(0.0, total_order_value - total_advance_paid), 2)
+
+    return {
+        "totalOrdersCount": len(orders_qs),
+        "deliveredOrdersCount": delivered_count,
+        "totalInvoicesCount": len(invoices_qs),
+        "totalOrderValue": total_order_value,
+        "totalAdvancePaid": total_advance_paid,
+        "totalBalanceDue": total_balance_due,
     }
 
 
 def bal_fields(party):
     current = balance_for_party(party)
-    return {
+    base = {
         "currentGoldBalanceGrams": current["gold"],
         "currentDiamondBalanceCts": current["diaCts"],
         "currentDiamondBalancePcs": current["diaPcs"],
         "currentLedgerBalanceCash": current["cash"],
     }
+    if str(party.party_type or "").upper() == "CUSTOMER":
+        base.update(_customer_summary(party))
+    return base
 
 
 def balance_from_id(pk):
@@ -63,18 +131,57 @@ def party_statement(party_id):
     if not party:
         return None
 
-    from billing.models import TaxInvoice
     from billing.serializers import TaxInvoiceSerializer
-    from orders.models import ManufacturingOrder
     from orders.utils import order_payload
 
-    ledgers = _party_ledger_qs(party).order_by("entry_date", "id")
-    orders_qs = ManufacturingOrder.objects.active().filter(customer_name__iexact=party.name.strip())
-    invoices_qs = TaxInvoice.objects.active().filter(customer_name__iexact=party.name.strip())
+    ledgers = list(_party_ledger_qs(party).order_by("entry_date", "id"))
+    orders_qs, invoices_qs = _customer_orders_and_invoices(party)
+    tx_rows = PartyLedgerEntrySerializer(ledgers, many=True).data
+
+    # Include unposted customer Sales Invoices as Debit rows so T-Ledger Debit vs Credit balances accurately
+    if str(party.party_type or "").upper() == "CUSTOMER":
+        existing_debit_refs = {
+            str(row.get("voucherNo") or "").strip().upper()
+            for row in tx_rows
+            if row.get("transactionType") == "DEBIT"
+        }
+        existing_debit_descs = " ".join(
+            str(row.get("description") or "").upper()
+            for row in tx_rows
+            if row.get("transactionType") == "DEBIT"
+        )
+        for inv in invoices_qs:
+            inv_no = str(inv.invoice_number or "").strip()
+            if inv_no and inv_no.upper() not in existing_debit_refs and inv_no.upper() not in existing_debit_descs:
+                tx_rows.append({
+                    "id": f"inv-{inv.pk}",
+                    "voucherNo": inv_no,
+                    "invoiceNumber": inv_no,
+                    "orderNumber": inv.order_number or "",
+                    "date": inv.invoice_date or "",
+                    "partyId": str(party.pk),
+                    "partyName": party.name,
+                    "partyType": "CUSTOMER",
+                    "category": "FINISHED_GOODS_SALE",
+                    "transactionType": "DEBIT",
+                    "amount": float(inv.total_amount or 0),
+                    "goldWeightGrams": 0,
+                    "diamondCarats": 0,
+                    "paymentMode": (inv.metadata or {}).get("paymentMode") or "Tax Invoice",
+                    "description": f"Sales Invoice {inv_no}",
+                    "isInvoiceDebit": True,
+                })
+
+    balances = balance_for_party(party)
+    summary = {**balances}
+    if str(party.party_type or "").upper() == "CUSTOMER":
+        summary.update(_customer_summary(party, ledgers=ledgers, orders_qs=orders_qs, invoices_qs=invoices_qs))
+
     return {
         "party": PartyAccountSerializer(party).data,
-        "balances": balance_for_party(party),
-        "transactions": PartyLedgerEntrySerializer(ledgers, many=True).data,
+        "summary": summary,
+        "balances": balances,
+        "transactions": tx_rows,
         "orders": [order_payload(o) for o in orders_qs],
         "invoices": TaxInvoiceSerializer(invoices_qs, many=True).data,
     }

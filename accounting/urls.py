@@ -3,7 +3,7 @@ from accounting.action_views import LoanEmiView
 from accounting.views import (
     ExpenseDetailView, ExpensesView,
     LoanDetailView, LoansView,
-    OldGoldView, PartnersView,
+    OldGoldView, PartnersView, RefiningBatchView,
     RozmelEntryDetailView, RozmelEntryView, RozmelView,
 )
 
@@ -20,6 +20,8 @@ loans_urlpatterns = [
 
 old_gold_urlpatterns = [
     path("", OldGoldView.as_view(), name="old-gold-list-create"),
+    path("refining", RefiningBatchView.as_view(), name="old-gold-refining"),
+    path("refining/<str:pk>/inward", RefiningBatchView.as_view(action="inward"), name="old-gold-refining-inward"),
     path("<str:pk>", OldGoldView.as_view(), name="old-gold-detail"),
 ]
 

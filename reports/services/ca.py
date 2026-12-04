@@ -9,8 +9,20 @@ def _inv_month(inv):
     return (inv.invoice_date or "")[:7] or "Unknown"
 
 
-def ca_overview(query=None):
+def _branch_invoices(query=None):
     invoices = list(TaxInvoice.objects.active())
+    branch = str((query or {}).get("branch") or "").strip().lower()
+    if branch and branch != "all":
+        invoices = [
+            inv for inv in invoices
+            if str((inv.metadata or {}).get("branchId") or "").strip().lower() == branch
+            or branch in str((inv.metadata or {}).get("branchName") or "").strip().lower()
+        ]
+    return invoices
+
+
+def ca_overview(query=None):
+    invoices = _branch_invoices(query)
     purchases = list(PurchaseReceipt.objects.active())
     expenses = list(Expense.objects.active())
     old_gold = list(OldGoldVoucher.objects.active())
@@ -40,7 +52,7 @@ def ca_overview(query=None):
 
 
 def gstr1_report(query=None):
-    invoices = list(TaxInvoice.objects.active().order_by("-invoice_date", "-id"))
+    invoices = sorted(_branch_invoices(query), key=lambda inv: ((inv.invoice_date or ""), inv.pk), reverse=True)
     month_filter = (query or {}).get("month")
     b2b = []
     b2c = []
@@ -82,7 +94,7 @@ def gstr1_report(query=None):
 
 
 def gstr3b_report(query=None):
-    invoices = list(TaxInvoice.objects.active())
+    invoices = _branch_invoices(query)
     purchases = list(PurchaseReceipt.objects.active())
     month_filter = (query or {}).get("month")
 
@@ -144,4 +156,179 @@ def stock_register_report(query=None):
 
 
 def ca_profit_loss_report(query=None):
-    return build_profit_loss(query=query)
+    pnl = build_profit_loss(query=query)
+    summary = pnl.get("summary") or {}
+    cogs = summary.get("cogsBreakdown") or {}
+    net_op = float(summary.get("netProfit") or 0)
+    tax_prov = round(max(0.0, net_op * 0.25), 2)
+    return {
+        "period": pnl.get("period") or "ALL",
+        "tradingAccount": {
+            "salesRevenue": float(summary.get("totalRevenue") or 0),
+            "customCadFeeRevenue": 0.0,
+            "totalRevenue": float(summary.get("totalRevenue") or 0),
+            "rawMaterialConsumption": round(float(cogs.get("goldAndWages") or 0) + float(cogs.get("diamonds") or 0), 2),
+            "karigarDirectLabour": 0.0,
+            "hallmarkDirectFees": float(cogs.get("hallmarking") or 0),
+            "directCogs": float(summary.get("totalCogs") or 0),
+            "grossProfit": float(summary.get("grossProfit") or 0),
+            "gpMarginPercent": float(summary.get("grossMarginPercent") or 0),
+        },
+        "operatingExpenses": {
+            "categories": summary.get("expenseCategoryBreakdown") or {},
+            "financeCostInterest": 0.0,
+            "totalIndirectExpenses": float(summary.get("operatingExpenses") or 0),
+        },
+        "netProfit": {
+            "netOperatingProfit": net_op,
+            "taxProvisionEstimated": tax_prov,
+            "netProfitAfterTax": round(net_op - tax_prov, 2),
+        },
+    }
+
+
+def ageing_report(query=None):
+    from datetime import date
+    from karigar.models import PartyLedgerEntry
+
+    today = date.today()
+    invoices = list(TaxInvoice.objects.active())
+    purchases = list(PurchaseReceipt.objects.active())
+
+    def _bucket_label(days):
+        if days <= 30:
+            return "0-30"
+        if days <= 60:
+            return "31-60"
+        if days <= 90:
+            return "61-90"
+        return "90+"
+
+    rec_buckets = {"0-30": 0.0, "31-60": 0.0, "61-90": 0.0, "90+": 0.0}
+    pay_buckets = {"0-30": 0.0, "31-60": 0.0, "61-90": 0.0, "90+": 0.0}
+    receivable_rows = []
+    payable_rows = []
+
+    for inv in invoices:
+        bal = max(0.0, float(inv.total_amount) - float(inv.paid_amount) - float(inv.refunded_amount))
+        if bal <= 0.01:
+            continue
+        try:
+            inv_dt = date.fromisoformat((inv.invoice_date or "")[:10])
+            days = max(0, (today - inv_dt).days)
+        except ValueError:
+            days = 0
+        b = _bucket_label(days)
+        rec_buckets[b] += bal
+        receivable_rows.append({
+            "invoiceNumber": inv.invoice_number,
+            "customerName": inv.customer_name,
+            "date": inv.invoice_date,
+            "daysOverdue": days,
+            "bucket": b,
+            "balanceDue": round(bal, 2),
+        })
+
+    for pur in purchases:
+        bal = max(0.0, float(pur.total_amount) - float(pur.paid_amount))
+        if bal <= 0.01:
+            continue
+        try:
+            pur_dt = date.fromisoformat((pur.receipt_date or "")[:10])
+            days = max(0, (today - pur_dt).days)
+        except ValueError:
+            days = 0
+        b = _bucket_label(days)
+        pay_buckets[b] += bal
+        payable_rows.append({
+            "purchaseNumber": pur.receipt_number,
+            "supplierName": pur.supplier_name,
+            "date": pur.receipt_date,
+            "daysOverdue": days,
+            "bucket": b,
+            "balanceDue": round(bal, 2),
+        })
+
+    return {
+        "receivablesSummary": {k: round(v, 2) for k, v in rec_buckets.items()},
+        "payablesSummary": {k: round(v, 2) for k, v in pay_buckets.items()},
+        "receivables": receivable_rows,
+        "payables": payable_rows,
+    }
+
+
+def balance_sheet_report(query=None):
+    from accounting.models import BusinessLoan
+    from karigar.models import PartyLedgerEntry
+    from crm.models import CustomerProfile, SchemeEnrollment
+
+    stock = stock_register_report(query)
+    inventory_assets = round(stock["jewelleryCostValue"] + stock["bullionValue"] + stock["diamondValue"], 2)
+
+    invoices = list(TaxInvoice.objects.active())
+    receivables = round(sum(max(0.0, float(i.total_amount) - float(i.paid_amount) - float(i.refunded_amount)) for i in invoices), 2)
+
+    cash_entries = list(PartyLedgerEntry.objects.active().filter(payment_mode__icontains="cash"))
+    cash_balance = max(0.0, round(
+        sum(float(e.amount) for e in cash_entries if e.transaction_type == "CREDIT")
+        - sum(float(e.amount) for e in cash_entries if e.transaction_type == "DEBIT"),
+        2,
+    ))
+    bank_entries = list(PartyLedgerEntry.objects.active().exclude(payment_mode__icontains="cash"))
+    bank_balance = round(
+        sum(float(e.amount) for e in bank_entries if e.transaction_type == "CREDIT")
+        - sum(float(e.amount) for e in bank_entries if e.transaction_type == "DEBIT"),
+        2,
+    )
+
+    purchases = list(PurchaseReceipt.objects.active())
+    payables = round(sum(max(0.0, float(p.total_amount) - float(p.paid_amount)) for p in purchases), 2)
+    loans = round(sum(float(l.outstanding_principal) for l in BusinessLoan.objects.active()), 2)
+    scheme_liability = round(sum(float(s.total_paid_amount) for s in SchemeEnrollment.objects.active().exclude(status="REDEEMED")), 2)
+    wallet_liability = round(sum(float(c.wallet_balance) for c in CustomerProfile.objects.active()), 2)
+
+    total_assets = round(inventory_assets + receivables + cash_balance + max(0.0, bank_balance), 2)
+    total_liabilities = round(payables + loans + scheme_liability + wallet_liability, 2)
+    net_equity = round(total_assets - total_liabilities, 2)
+
+    return {
+        "assets": {
+            "inventoryValuation": inventory_assets,
+            "accountsReceivable": receivables,
+            "cashInHand": cash_balance,
+            "bankBalances": round(max(0.0, bank_balance), 2),
+            "totalAssets": total_assets,
+        },
+        "liabilitiesAndEquity": {
+            "accountsPayable": payables,
+            "businessLoansOutstanding": loans,
+            "savingSchemeLiability": scheme_liability,
+            "customerWalletLiability": wallet_liability,
+            "totalLiabilities": total_liabilities,
+            "ownersCapitalAndRetainedSurplus": net_equity,
+            "totalLiabilitiesAndEquity": round(total_liabilities + net_equity, 2),
+        },
+    }
+
+
+def cash_flow_report(query=None):
+    invoices = list(TaxInvoice.objects.active())
+    purchases = list(PurchaseReceipt.objects.active())
+    expenses = list(Expense.objects.active())
+    old_gold = list(OldGoldVoucher.objects.active())
+
+    inflows_sales = round(sum(float(i.paid_amount) for i in invoices), 2)
+    outflows_purchases = round(sum(float(p.paid_amount) for p in purchases), 2)
+    outflows_expenses = round(sum(float(e.amount) for e in expenses), 2)
+    outflows_old_gold = round(sum(float(v.total_valuation_amount) for v in old_gold if v.settlement_type == "CASH_PAYOUT"), 2)
+    net_operating_cash = round(inflows_sales - outflows_purchases - outflows_expenses - outflows_old_gold, 2)
+
+    return {
+        "operatingInflows": {"customerCollections": inflows_sales},
+        "operatingOutflows": {
+            "supplierPayments": outflows_purchases,
+            "operatingExpenses": outflows_expenses,
+            "oldGoldCashPayouts": outflows_old_gold,
+        },
+        "netOperatingCashFlow": net_operating_cash,
+    }

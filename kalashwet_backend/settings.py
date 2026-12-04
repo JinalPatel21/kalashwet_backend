@@ -10,7 +10,12 @@ https://docs.djangoproject.com/en/6.0/ref/settings/
 
 import base64
 from datetime import timedelta
+import mimetypes
 from pathlib import Path
+
+mimetypes.add_type('image/webp', '.webp')
+mimetypes.add_type('image/avif', '.avif')
+from corsheaders.defaults import default_headers
 import dotenv
 import os
 from kalashwet_backend.setting.function import *
@@ -46,7 +51,10 @@ if DEBUG:
     for host in ['testserver', 'localhost', '127.0.0.1']:
         if host not in ALLOWED_HOSTS:
             ALLOWED_HOSTS.append(host)
-CSRF_TRUSTED_ORIGINS = [o.strip() for o in os.environ.get('CSRF_TRUSTED_ORIGINS', '').split(',') if o.strip()]
+CSRF_TRUSTED_ORIGINS = [
+    o.strip().rstrip('/') for o in os.environ.get('CSRF_TRUSTED_ORIGINS', '').split(',')
+    if o.strip()
+]
 
 # Toggles DRF's BrowsableAPIRenderer and Django Admin gate.
 IS_BROWSABLE = get_bool('IS_BROWSABLE', False)
@@ -81,6 +89,7 @@ INSTALLED_APPS = [
     'accounting.apps.AccountingConfig',
     'operations.apps.OperationsConfig',
     'reports.apps.ReportsConfig',
+    'crm.apps.CrmConfig',
 
     'debug_toolbar',
     'corsheaders',
@@ -88,12 +97,14 @@ INSTALLED_APPS = [
 
 
 CORS_ALLOWED_ORIGINS = [
-    origin.strip() for origin in os.environ.get('CORS_ALLOWED_ORIGINS', '').split(',')
+    origin.strip().rstrip('/') for origin in os.environ.get('CORS_ALLOWED_ORIGINS', '').split(',')
     if origin.strip()
 ]
 
 CORS_ALLOW_ALL_ORIGINS = DEBUG and not CORS_ALLOWED_ORIGINS
 CORS_ALLOW_CREDENTIALS = True
+CORS_ALLOW_PRIVATE_NETWORK = DEBUG
+CORS_ALLOW_HEADERS = (*default_headers, 'ngrok-skip-browser-warning')
 
 
 DEBUG_TOOLBAR_PANELS = [

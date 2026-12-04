@@ -55,7 +55,10 @@ class JewelleryStockSerializer(_ExtraMixin, serializers.ModelSerializer):
         data = super().to_representation(instance)
         for k in ("grossWeightGrams", "netWeightGrams", "diamondCarats", "costPrice", "sellingPrice"):
             data[k] = float(data[k] or 0)
-        return self._merge_extra(instance, data)
+        merged = self._merge_extra(instance, data)
+        merged.setdefault("goldValue", 0)
+        merged.setdefault("diamondValue", 0)
+        return merged
 
 
 class BullionStockSerializer(_ExtraMixin, serializers.ModelSerializer):
@@ -102,7 +105,10 @@ class BullionStockSerializer(_ExtraMixin, serializers.ModelSerializer):
         data = super().to_representation(instance)
         for k in ("purityPercentage", "weightGrams", "fineWeightGrams", "ratePerGram", "totalPurchaseCost"):
             data[k] = float(data[k] or 0)
-        return self._merge_extra(instance, data)
+        merged = self._merge_extra(instance, data)
+        if not merged.get("supplier") and merged.get("supplierName"):
+            merged["supplier"] = merged["supplierName"]
+        return merged
 
 
 class DiamondLotSerializer(_ExtraMixin, serializers.ModelSerializer):
@@ -148,7 +154,14 @@ class DiamondLotSerializer(_ExtraMixin, serializers.ModelSerializer):
         data = super().to_representation(instance)
         for k in ("totalCarats", "availableCarats", "ratePerCarat"):
             data[k] = float(data[k] or 0)
-        return self._merge_extra(instance, data)
+        merged = self._merge_extra(instance, data)
+        merged.setdefault("diamondType", merged.get("classification") or "Moissanite")
+        merged.setdefault("totalPieces", merged.get("pieces") or 0)
+        merged.setdefault(
+            "totalLotValue",
+            round(float(merged.get("totalCarats") or 0) * float(merged.get("ratePerCarat") or 0), 2),
+        )
+        return merged
 
 
 class InventoryCountSessionSerializer(serializers.ModelSerializer):
@@ -160,3 +173,75 @@ class InventoryCountSessionSerializer(serializers.ModelSerializer):
     class Meta:
         model = InventoryCountSession
         fields = ["id", "status", "startedAt", "finishedAt", "countedItems", "scans"]
+
+
+class DiamondCertificateSerializer(serializers.ModelSerializer):
+    id = serializers.SerializerMethodField()
+    certNumber = serializers.CharField(source="cert_number")
+    stoneType = serializers.CharField(source="stone_type", required=False, default="Lab-Grown Diamond")
+    cutGrade = serializers.CharField(source="cut_grade", required=False, allow_blank=True, default="Excellent")
+    laserInscription = serializers.CharField(source="laser_inscription", required=False, allow_blank=True, default="")
+    rapPriceUsd = serializers.FloatField(source="rap_price_usd", required=False, default=0)
+    discountPct = serializers.FloatField(source="discount_pct", required=False, default=0)
+    finalPriceInr = serializers.FloatField(source="final_price_inr", required=False, default=0)
+    diamondLotId = serializers.CharField(source="diamond_lot_id", required=False, allow_blank=True, default="")
+    jewellerySku = serializers.CharField(source="jewellery_sku", required=False, allow_blank=True, default="")
+    certUrl = serializers.CharField(source="cert_url", required=False, allow_blank=True, default="")
+
+    class Meta:
+        from inventory.models import DiamondCertificate
+        model = DiamondCertificate
+        fields = [
+            "id", "certNumber", "lab", "stoneType", "shape", "carat", "color", "clarity",
+            "cutGrade", "polish", "symmetry", "fluorescence", "laserInscription",
+            "rapPriceUsd", "discountPct", "finalPriceInr", "diamondLotId", "jewellerySku",
+            "certUrl", "status", "notes", "created_at",
+        ]
+
+    def get_id(self, obj):
+        return str(obj.pk)
+
+    def to_representation(self, instance):
+        data = super().to_representation(instance)
+        data["carat"] = float(data.get("carat") or 0)
+        return data
+
+
+class StoneAssortmentLogSerializer(serializers.ModelSerializer):
+    id = serializers.SerializerMethodField()
+    assortmentNumber = serializers.CharField(source="assortment_number")
+    assortmentDate = serializers.CharField(source="assortment_date")
+    actionType = serializers.CharField(source="action_type")
+    sourceLotId = serializers.SerializerMethodField()
+    sourceLotNumber = serializers.SerializerMethodField()
+    targetLotId = serializers.SerializerMethodField()
+    targetLotNumber = serializers.SerializerMethodField()
+    sourceCarats = serializers.FloatField(source="source_carats")
+    sourcePieces = serializers.IntegerField(source="source_pieces")
+    outputCarats = serializers.FloatField(source="output_carats")
+    outputPieces = serializers.IntegerField(source="output_pieces")
+    lossCarats = serializers.FloatField(source="loss_carats")
+
+    class Meta:
+        from inventory.models import StoneAssortmentLog
+        model = StoneAssortmentLog
+        fields = [
+            "id", "assortmentNumber", "assortmentDate", "actionType",
+            "sourceLotId", "sourceLotNumber", "targetLotId", "targetLotNumber",
+            "sourceCarats", "sourcePieces", "outputCarats", "outputPieces", "lossCarats", "notes", "created_at",
+        ]
+
+    def get_id(self, obj):
+        return str(obj.pk)
+
+    def get_sourceLotId(self, obj):
+        return str(obj.source_lot_id)
+
+    def get_sourceLotNumber(self, obj):
+        return obj.source_lot.lot_number if obj.source_lot_id else ""
+
+    def get_targetLotId(self, obj):
+        return str(obj.target_lot_id) if obj.target_lot_id else ""
+
+    def get_targetLotNumber(self, obj):
+        return obj.target_lot.lot_number if obj.target_lot_id else ""

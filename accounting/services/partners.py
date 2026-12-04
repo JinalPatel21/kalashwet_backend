@@ -30,6 +30,15 @@ def get_partner_config_dict():
     return config
 
 
+def _partner_name_map(config=None):
+    cfg = config or get_partner_config_dict()
+    return {
+        val.get("id", key): val.get("name", key)
+        for key, val in cfg.items()
+        if isinstance(val, dict)
+    }
+
+
 @transaction.atomic
 def save_partner_config(config):
     for key, val in config.items():
@@ -37,15 +46,18 @@ def save_partner_config(config):
             continue
         known = {"id", "name", "phone"}
         extra = {k: v for k, v in val.items() if k not in known}
+        partner_id = val.get("id") or ("p1" if key == "partner1" else "p2")
+        name = str(val.get("name") or key)
         PartnerConfig.objects.update_or_create(
             partner_key=key,
             defaults={
-                "partner_id": val.get("id") or ("p1" if key == "partner1" else "p2"),
-                "name": str(val.get("name") or key),
+                "partner_id": partner_id,
+                "name": name,
                 "phone": str(val.get("phone") or ""),
                 "extra": extra,
             },
         )
+        PartnerTransaction.objects.active().filter(partner_id=partner_id).update(partner_name=name)
     return get_partner_config_dict()
 
 
@@ -88,7 +100,11 @@ def partner_summary(config, rows):
 
 def partner_dashboard():
     config = get_partner_config_dict()
+    name_map = _partner_name_map(config)
     rows = PartnerTransactionSerializer(PartnerTransaction.objects.active(), many=True).data
+    for row in rows:
+        if not row.get("partnerName"):
+            row["partnerName"] = name_map.get(row.get("partnerId"), row.get("partnerId") or "Partner")
     summary = partner_summary(config, rows)
     return {
         "config": config,
@@ -101,7 +117,11 @@ def partner_dashboard():
 
 @transaction.atomic
 def create_partner_transaction(data):
-    serializer = PartnerTransactionSerializer(data=data)
+    payload = dict(data)
+    if not payload.get("partnerName"):
+        pid = payload.get("partnerId") or "p1"
+        payload["partnerName"] = _partner_name_map().get(pid, "Partner")
+    serializer = PartnerTransactionSerializer(data=payload)
     serializer.is_valid(raise_exception=True)
     tx = serializer.save()
     if tx.tx_type == "COMPANY_UPAD":

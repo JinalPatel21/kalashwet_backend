@@ -1,7 +1,7 @@
 from django.test import SimpleTestCase
 from django.urls import resolve
 
-from reports.services.dashboard import _effective_revenue, _in_range
+from reports.services.dashboard import _cost_split, _effective_revenue, _in_range, _parse_range
 
 
 class ReportsTests(SimpleTestCase):
@@ -22,6 +22,19 @@ class ReportsTests(SimpleTestCase):
             end_date="2026-12-31",
         )
         self.assertEqual(rev, 50000.0)
+
+    def test_period_range_and_cost_split(self):
+        from datetime import date
+
+        today_str = date.today().isoformat()
+        self.assertEqual(_parse_range({"period": "TODAY"}), (today_str, today_str))
+        self.assertEqual(_parse_range({"period": "ALL"}), (None, None))
+        split = _cost_split(64000, item_gold_hint=94000, item_dia_hint=198000, wages=13920, hallmarking=45)
+        self.assertAlmostEqual(
+            split["goldAndWages"] + split["diamonds"] + split["hallmarking"] + split["courier"],
+            64000.0,
+            places=2,
+        )
 
     def test_report_urls_resolve_under_v1(self):
         for path in ("/v1/dashboard", "/v1/ca/gstr1", "/v1/profit-loss"):

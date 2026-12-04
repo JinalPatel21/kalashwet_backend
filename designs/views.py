@@ -1,7 +1,9 @@
+from uuid import uuid4
 from django.db.models import Q
+from rest_framework.permissions import AllowAny
 from rest_framework.response import Response
 
-from core.base import ERPListCreateAPIView, ERPRetrieveUpdateDestroyAPIView
+from core.base import ERPAPIView, ERPListCreateAPIView, ERPRetrieveUpdateDestroyAPIView, now_iso
 from designs.models import CustomDesignRequest, Design
 from designs.serializers import CustomDesignRequestSerializer, DesignSerializer
 
@@ -96,3 +98,88 @@ class CustomRequestsView(ERPListCreateAPIView):
         serializer.is_valid(raise_exception=True)
         instance = serializer.save()
         return self.respond(self.get_serializer(instance).data, "Custom design request saved.", 201)
+
+
+class CustomRequestCadReviewView(ERPAPIView):
+    """Advance CAD version and record customer approval or revision feedback."""
+    erp_module = "custom"
+    erp_permission_key = "QUOTATION"
+
+    def post(self, request, pk):
+        obj = CustomDesignRequest.objects.active().filter(pk=int(pk)).first() if str(pk).isdigit() else None
+        if not obj:
+            return self.error("Custom design request not found.", status=404)
+        extra = dict(obj.extra or {})
+        action_status = str(request.data.get("cadApprovalStatus") or "SENT_FOR_APPROVAL").upper()
+        version = int(request.data.get("cadVersion") or extra.get("cadVersion") or 1)
+        if request.data.get("incrementVersion"):
+            version += 1
+        history = list(extra.get("cadHistory") or [])
+        history.insert(0, {
+            "version": version,
+            "status": action_status,
+            "feedback": request.data.get("cadFeedback") or "",
+            "reviewedBy": request.data.get("reviewedBy") or obj.customer_name or "Client",
+            "at": now_iso(),
+        })
+        token = str(extra.get("cadToken") or uuid4().hex[:12])
+        extra.update({
+            "cadToken": token,
+            "cadApprovalStatus": action_status,
+            "cadVersion": version,
+            "cadFeedback": request.data.get("cadFeedback") or "",
+            "cadApprovedAt": now_iso() if action_status == "APPROVED" else extra.get("cadApprovedAt", ""),
+            "cadHistory": history[:25],
+        })
+        obj.extra = extra
+        if action_status == "APPROVED":
+            obj.status = "CAD_APPROVED"
+        elif action_status == "REVISION_REQUESTED":
+            obj.status = "CAD_REVISION"
+        else:
+            obj.status = "CAD_REVIEW"
+        obj.save(update_fields=["extra", "status", "updated_at"])
+        return self.respond(CustomDesignRequestSerializer(obj).data, f"CAD v{version} status updated to {action_status}.")
+
+
+class PublicCadApprovalView(ERPAPIView):
+    """Tokenized public client link to view & approve/revise a custom CAD design."""
+    permission_classes = [AllowAny]
+
+    @staticmethod
+    def _find_by_token(token):
+        return CustomDesignRequest.objects.active().filter(extra__cadToken=str(token)).first()
+
+    def get(self, request, token):
+        obj = self._find_by_token(token)
+        if not obj:
+            return self.error("CAD approval link not found or expired.", status=404)
+        return self.respond(CustomDesignRequestSerializer(obj).data)
+
+    def post(self, request, token):
+        obj = self._find_by_token(token)
+        if not obj:
+            return self.error("CAD approval link not found or expired.", status=404)
+        extra = dict(obj.extra or {})
+        action_status = str(request.data.get("cadApprovalStatus") or "APPROVED").upper()
+        if action_status not in {"APPROVED", "REVISION_REQUESTED"}:
+            return self.error("Invalid client CAD action.", status=400)
+        version = int(extra.get("cadVersion") or 1)
+        history = list(extra.get("cadHistory") or [])
+        history.insert(0, {
+            "version": version,
+            "status": action_status,
+            "feedback": request.data.get("cadFeedback") or "",
+            "reviewedBy": request.data.get("reviewedBy") or obj.customer_name or "Client",
+            "at": now_iso(),
+        })
+        extra.update({
+            "cadApprovalStatus": action_status,
+            "cadFeedback": request.data.get("cadFeedback") or "",
+            "cadApprovedAt": now_iso() if action_status == "APPROVED" else extra.get("cadApprovedAt", ""),
+            "cadHistory": history[:25],
+        })
+        obj.extra = extra
+        obj.status = "CAD_APPROVED" if action_status == "APPROVED" else "CAD_REVISION"
+        obj.save(update_fields=["extra", "status", "updated_at"])
+        return self.respond(CustomDesignRequestSerializer(obj).data, "Thank you! Your CAD response has been recorded.")

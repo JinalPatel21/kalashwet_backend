@@ -97,6 +97,15 @@ class DesignSerializer(serializers.ModelSerializer):
     def to_representation(self, instance):
         data = super().to_representation(instance)
         data["id"] = str(data["id"])
+        files = dict(data.get("files") or {})
+        img_url = data.get("imageUrl") or ""
+        images = list(files.get("images") or [])
+        if not images and img_url:
+            images = [img_url]
+            files["images"] = images
+        if not img_url and images:
+            data["imageUrl"] = images[0]
+        data["files"] = files
         return {**(instance.extra or {}), **data}
 
 

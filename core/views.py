@@ -10,16 +10,20 @@ from core.services.access import (
     perms,
     role_for,
     save_access_control,
+    sync_roles_with_catalog,
 )
 from core.services.rates import fetch_live_rates, get_rates_dict, update_manual_rates
 from core.services.settings import (
     add_setting_option,
     get_settings_data,
     remove_setting_option,
+    reset_settings_to_defaults,
     update_settings,
 )
 from core.services.system import (
     audit_summary,
+    close_financial_year,
+    configure_backup_schedule,
     export_backup_payload,
     reset_transactions_data,
     restore_backup_payload,
@@ -109,6 +113,16 @@ class SettingsView(ERPAPIView):
         return self.put(request)
 
 
+class SettingsResetView(ERPAPIView):
+    erp_module = "ERP_SETTINGS"
+    erp_permission_key = "ERP_SETTINGS"
+
+    def post(self, request):
+        if not request.user.is_superuser:
+            return self.error("Only an Admin can reset master dropdown lists.", status=403)
+        return self.respond(reset_settings_to_defaults(), "Master dropdown defaults restored.")
+
+
 class SettingsOptionView(ERPAPIView):
     erp_module = "ERP_SETTINGS"
     erp_permission_key = "ERP_SETTINGS"
@@ -116,8 +130,11 @@ class SettingsOptionView(ERPAPIView):
     def post(self, request, category=None, option_type=None, identifier=None):
         cat = category or request.data.get("category")
         opt = option_type or request.data.get("optionType") or request.data.get("option_type")
+        is_super = bool(request.user.is_superuser)
+        if (cat, opt) == ("access", "roles") and not is_super:
+            return self.error("Only an Admin login can add ERP roles in Masters.", status=403)
         item = request.data.get("item") if "item" in request.data else request.data.get("value", request.data)
-        rows, err = add_setting_option(cat, opt, item)
+        rows, err = add_setting_option(cat, opt, item, is_superuser=is_super)
         if err:
             return self.error(err, status=400)
         return self.respond(rows, "Option added")
@@ -125,8 +142,11 @@ class SettingsOptionView(ERPAPIView):
     def delete(self, request, category=None, option_type=None, identifier=None):
         cat = category or request.query_params.get("category") or request.data.get("category")
         opt = option_type or request.query_params.get("optionType") or request.data.get("optionType")
+        is_super = bool(request.user.is_superuser)
+        if (cat, opt) == ("access", "roles") and not is_super:
+            return self.error("Only an Admin login can remove ERP roles from Masters.", status=403)
         ident = identifier or request.query_params.get("id") or request.data.get("identifier") or ""
-        rows, err = remove_setting_option(cat, opt, str(ident))
+        rows, err = remove_setting_option(cat, opt, str(ident), is_superuser=is_super)
         if err:
             return self.error(err, status=400)
         return self.respond(rows, "Option removed")
@@ -204,3 +224,29 @@ class SystemResetView(ERPAPIView):
 
     def post(self, request):
         return self.respond(reset_transactions_data(), "Transactional data reset")
+
+
+class SystemFinancialYearCloseView(ERPAPIView):
+    erp_module = "SYSTEM_AUDIT"
+    erp_permission_key = "SYSTEM_AUDIT"
+
+    def post(self, request):
+        return self.respond(close_financial_year(request.data), "Financial Year closed & new prefix activated.")
+
+
+class SystemBackupScheduleView(ERPAPIView):
+    erp_module = "SYSTEM_AUDIT"
+    erp_permission_key = "SYSTEM_AUDIT"
+
+    def post(self, request):
+        return self.respond(configure_backup_schedule(request.data), "Backup schedule updated.")
+
+
+class AccessSyncRolesView(ERPAPIView):
+    erp_module = "SECURITY"
+    erp_permission_key = "SECURITY"
+
+    def post(self, request):
+        if not request.user.is_superuser:
+            return self.error("Only an Admin can sync role module permissions.", status=403)
+        return self.respond(sync_roles_with_catalog(), "Synced all ERP modules to existing roles.")

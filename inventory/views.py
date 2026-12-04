@@ -1,12 +1,19 @@
+from pathlib import Path
+from django.core.files.storage import default_storage
+from django.db.models import Q
 from rest_framework.exceptions import NotFound
+from rest_framework.parsers import FormParser, JSONParser, MultiPartParser
 from rest_framework.response import Response
 
 from core.base import ERPAPIView, ERPListCreateAPIView, ERPRetrieveUpdateDestroyAPIView
-from inventory.models import BullionStock, DiamondLot, JewelleryStock
-from inventory.serializers import BullionStockSerializer, DiamondLotSerializer, JewelleryStockSerializer
+from inventory.models import BullionStock, DiamondCertificate, DiamondLot, JewelleryStock, StoneAssortmentLog
+from inventory.serializers import (
+    BullionStockSerializer, DiamondCertificateSerializer, DiamondLotSerializer,
+    JewelleryStockSerializer, StoneAssortmentLogSerializer,
+)
 from inventory.services import (
-    active_session, available_resources, clear_inventory,
-    finish_inventory_count, inventory_overview, scan_inventory_item,
+    active_session, assort_diamond_packets, available_resources, bulk_scan_inventory_items,
+    clear_inventory, finish_inventory_count, inventory_overview, scan_inventory_item,
     serialize_session, start_inventory_count,
 )
 
@@ -30,7 +37,11 @@ class InventoryStockView(ERPListCreateAPIView):
 
     def get_queryset(self):
         model, _ = self._pair()
-        return model.objects.active()
+        qs = model.objects.active()
+        branch = (self.request.query_params.get("branch") or "").strip()
+        if branch and branch.upper() != "ALL":
+            qs = qs.filter(Q(location__icontains=branch) | Q(extra__branchName__icontains=branch) | Q(extra__branchId=branch))
+        return qs
 
     def list(self, request, *args, **kwargs):
         rows = self.get_serializer(self.get_queryset(), many=True).data
@@ -146,3 +157,90 @@ class ClearInventoryView(ERPAPIView):
     def delete(self, request):
         clear_inventory()
         return self.respond(message="Inventory cleared")
+
+
+class InventoryBulkScanView(ERPAPIView):
+    erp_module = "inventory"
+    erp_permission_key = "INVENTORY"
+
+    def post(self, request, pk):
+        codes = request.data.get("codes") or []
+        if isinstance(codes, str):
+            codes = [line.strip() for line in codes.replace(",", "\n").splitlines() if line.strip()]
+        if not codes:
+            return self.error("Provide one or more RFID/barcode codes to scan.", 400)
+        return self.respond(bulk_scan_inventory_items(pk, codes))
+
+
+class DiamondCertificateView(ERPListCreateAPIView):
+    erp_module = "inventory"
+    erp_permission_key = "INVENTORY"
+    serializer_class = DiamondCertificateSerializer
+    parser_classes = [MultiPartParser, FormParser, JSONParser]
+
+    def get_queryset(self):
+        return DiamondCertificate.objects.active()
+
+    def list(self, request, *args, **kwargs):
+        rows = self.get_serializer(self.get_queryset(), many=True).data
+        return Response({"success": True, "count": len(rows), "data": rows})
+
+    def create(self, request, *args, **kwargs):
+        raw = dict(request.data.items()) if hasattr(request.data, "items") else dict(request.data)
+        upload = request.FILES.get("certFile")
+        if upload:
+            safe_name = Path(upload.name).name.replace(" ", "-")
+            saved = default_storage.save(f"erp/certificates/{safe_name}", upload)
+            raw["certUrl"] = default_storage.url(saved)
+        serializer = self.get_serializer(data=raw)
+        serializer.is_valid(raise_exception=True)
+        obj = serializer.save()
+        return self.respond(self.get_serializer(obj).data, "Diamond certificate registered.", 201)
+
+
+class DiamondCertificateDetailView(ERPRetrieveUpdateDestroyAPIView):
+    erp_module = "inventory"
+    erp_permission_key = "INVENTORY"
+    serializer_class = DiamondCertificateSerializer
+
+    def get_queryset(self):
+        return DiamondCertificate.objects.active()
+
+    def get_object(self):
+        lookup = str(self.kwargs.get("pk") or "")
+        obj = self.get_queryset().filter(pk=int(lookup)).first() if lookup.isdigit() else None
+        if not obj:
+            raise NotFound("Certificate not found.")
+        return obj
+
+    def update(self, request, *args, **kwargs):
+        obj = self.get_object()
+        serializer = self.get_serializer(obj, data=request.data, partial=True)
+        serializer.is_valid(raise_exception=True)
+        return self.respond(self.get_serializer(serializer.save()).data, "Certificate updated.")
+
+    def destroy(self, request, *args, **kwargs):
+        obj = self.get_object()
+        obj.is_active = False
+        obj.save(update_fields=["is_active", "updated_at"])
+        return self.respond(message="Certificate deleted.")
+
+
+class StoneAssortmentView(ERPListCreateAPIView):
+    erp_module = "inventory"
+    erp_permission_key = "INVENTORY"
+    serializer_class = StoneAssortmentLogSerializer
+
+    def get_queryset(self):
+        return StoneAssortmentLog.objects.active().select_related("source_lot", "target_lot")
+
+    def list(self, request, *args, **kwargs):
+        rows = self.get_serializer(self.get_queryset(), many=True).data
+        return Response({"success": True, "count": len(rows), "data": rows})
+
+    def create(self, request, *args, **kwargs):
+        try:
+            row = assort_diamond_packets(request.data)
+        except ValueError as exc:
+            return self.error(str(exc), 400)
+        return self.respond(row, "Diamond parcel assorted cleanly.", 201)
