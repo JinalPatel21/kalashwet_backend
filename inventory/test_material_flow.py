@@ -168,3 +168,40 @@ class KarigarDeskFlowTests(TestCase):
         self.assertEqual(res.status_code, 201, res.data)
         returned = DiamondLot.objects.get(lot_number__startswith="RET-DIA")
         self.assertEqual((returned.available_carats, returned.supplier_name), (D("0.3"), "Returned by Ravi"))
+
+
+class MiddlemanProfitTests(TestCase):
+    """Gold stays the shop's; the factory charges labour. Profit = sale -
+    (gold at purchase rate + diamonds at purchase rate + labour + hallmark)."""
+
+    def setUp(self):
+        self.client = erp_client()
+        BullionStock.objects.create(batch_number="G13K", purity_percentage=D("99.9"), weight_grams=D("10"),
+                                    fine_weight_grams=D("9.99"), rate_per_gram=D("13000"))
+        self.lot = DiamondLot.objects.create(lot_number="LGD", total_carats=D("2"), available_carats=D("2"),
+                                             rate_per_carat=D("15000"))
+        self.order = ManufacturingOrder.objects.create(order_number="KS-ORD-MM", total_amount=40000)
+
+    def _act(self, action, body=None):
+        return self.client.post(f"/v1/manufacturing-orders/{self.order.pk}/{action}", body or {}, format="json")
+
+    def test_profit_uses_purchase_rates_and_labour(self):
+        from reports.services.dashboard import build_profit_loss
+
+        self._act("issue-factory", {"issuedGoldWeight": 2, "karigarName": "Ravi",
+                                    "diamondItems": [{"lotId": str(self.lot.pk), "carats": 0.5}]})
+        self._act("receive-factory", {"returnedGoldWeight": 1.9, "returnedScrapWeight": 0.1,
+                                      "returnedDiamondCarats": 0.5, "goldMakingCharges": 600,
+                                      "diamondSettingCharges": 400, "hallmarkFee": 45})
+        self.assertEqual(self._act("inward-stock").status_code, 200)
+        # gold: 2 g issued, 0.1 g scrap back -> 1.9 g x 13,000 = 24,700; diamonds 0.5 x 15,000 = 7,500
+        expected_cost = 24700 + 7500 + 600 + 400 + 45
+        self.assertEqual(JewelleryStock.objects.get().cost_price, D(str(expected_cost)))
+        row = next(r for r in build_profit_loss()["orderBreakdown"] if r["orderNumber"] == "KS-ORD-MM")
+        self.assertEqual(row["directCost"], expected_cost)
+        self.assertEqual(row["profit"], 40000 - expected_cost)
+        self.assertEqual(row["costDetail"]["gold"], 24700)
+        # A later purchase-rate correction flows straight into profit.
+        BullionStock.objects.filter(batch_number="G13K").update(rate_per_gram=D("12000"))
+        row = next(r for r in build_profit_loss()["orderBreakdown"] if r["orderNumber"] == "KS-ORD-MM")
+        self.assertEqual(row["costDetail"]["gold"], 22800)

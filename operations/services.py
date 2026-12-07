@@ -1,10 +1,12 @@
 from decimal import Decimal
 from django.db import transaction
+from django.db.models import Q
 
 from accounting.models import Expense
 from billing.models import TaxInvoice
 from core.base import make_code, now_iso
 from inventory.models import BullionStock, DiamondLot, JewelleryStock, StockMovement
+from inventory.serializers import JewelleryStockSerializer
 from karigar.models import PartyAccount, PartyLedgerEntry
 from operations.models import (
     ApprovalMemo,
@@ -178,6 +180,90 @@ def _extract_common_extra(payload, handled_keys):
     return {k: v for k, v in payload.items() if k not in handled_keys}
 
 
+def party_for_supplier(supplier):
+    """The Artisans & Party Ledgers account behind a supplier: the linked
+    party (supplier_sync), else a party with the same name or firm name."""
+    if not supplier:
+        return None
+    party_id = str((supplier.extra or {}).get("partyId") or "")
+    if party_id.isdigit():
+        party = PartyAccount.objects.active().filter(pk=int(party_id)).first()
+        if party:
+            return party
+    name = (supplier.name or "").strip()
+    return PartyAccount.objects.active().filter(Q(name__iexact=name) | Q(firm_name__iexact=name)).first() if name else None
+
+
+def _purchase_summary(items):
+    """Carats / grams bought and a one-line description of a purchase bill."""
+    carats = Decimal("0"); pieces = 0; grams = Decimal("0"); parts = []
+    for raw in items or []:
+        if not isinstance(raw, dict):
+            continue
+        cat = str(raw.get("category") or "").lower()
+        if cat in ("diamonds", "diamond"):
+            cts = _to_dec(raw.get("totalCarats") or raw.get("carats") or 0)
+            pcs = int(_to_float(raw.get("totalPieces") or raw.get("pieces") or 0))
+            rate = _to_float(raw.get("ratePerCarat") or 0)
+            carats += cts; pieces += pcs
+            kind = " ".join(x for x in [raw.get("classification") or "", raw.get("shape") or ""] if x).strip()
+            parts.append(f"{float(cts):.3f} ct{f' {kind}' if kind else ''}{f' ({pcs} pcs)' if pcs else ''} @ ₹{rate:,.0f}/ct")
+        elif cat in ("bullion", "gold"):
+            g = _to_dec(raw.get("weightGrams") or 0)
+            rate = _to_float(raw.get("ratePerGram") or 0)
+            grams += g
+            parts.append(f"{float(g):.3f} g {raw.get('metalType') or 'gold'} @ ₹{rate:,.0f}/g")
+        else:
+            parts.append(f"{raw.get('title') or 'Jewellery'} {raw.get('sku') or ''} ({_to_float(raw.get('netWeightGrams')):.3f} g)".replace("  ", " "))
+    return carats, pieces, grams, "; ".join(parts)
+
+
+def post_purchase_to_party(receipt):
+    """Show a purchase bill (and what was paid with it) in the supplier's
+    khata / Full Passbook. Safe to call twice."""
+    party = party_for_supplier(receipt.supplier)
+    if not party:
+        return None
+    voucher = f"PUR-{receipt.receipt_number}-{receipt.pk}"
+    if PartyLedgerEntry.objects.filter(voucher_no=voucher).exists():
+        return None
+    carats, pieces, grams, summary = _purchase_summary(receipt.items)
+    tax = _to_float((receipt.extra or {}).get("taxAmount"))
+    gst_pct = (receipt.extra or {}).get("gstPercent")
+    tax_text = f" + GST{f' {gst_pct}%' if gst_pct not in (None, '') else ''} ₹{tax:,.2f}" if tax else ""
+    entry = PartyLedgerEntry.objects.create(
+        voucher_no=voucher,
+        party=party,
+        party_name=party.name,
+        party_type=party.party_type,
+        entry_date=str(receipt.receipt_date or _today_str())[:10],
+        category="PURCHASE_BILL",
+        transaction_type="CREDIT",
+        amount=receipt.total_amount,
+        gold_weight_grams=grams,
+        diamond_carats=carats,
+        diamond_pieces=pieces,
+        payment_mode="Purchase Bill",
+        description=f"Purchase bill {receipt.receipt_number}: {summary}{tax_text}"[:300],
+        extra={"purchaseId": str(receipt.pk), "receiptNumber": receipt.receipt_number, "taxAmount": tax, "gstPercent": gst_pct},
+    )
+    if receipt.paid_amount and receipt.paid_amount > 0:
+        PartyLedgerEntry.objects.create(
+            voucher_no=f"{voucher}-PAID",
+            party=party,
+            party_name=party.name,
+            party_type=party.party_type,
+            entry_date=entry.entry_date,
+            category="SUPPLIER_PAYMENT",
+            transaction_type="DEBIT",
+            amount=receipt.paid_amount,
+            payment_mode=receipt.payment_mode or "Cash",
+            description=f"Paid with purchase bill {receipt.receipt_number}",
+            extra={"purchaseId": str(receipt.pk)},
+        )
+    return entry
+
+
 def _create_purchase_stock_items(receipt, items):
     cat = (receipt.category or "jewellery").lower()
     created_ids = []
@@ -259,6 +345,15 @@ def _create_purchase_stock_items(receipt, items):
                 location=raw.get("location") or "Main Safe Vault",
                 status="IN_STOCK",
             )
+            # Keep the rest of the item details (photo, hallmark, gold /
+            # diamond rates, notes...) the same way a direct stock entry does.
+            details = {k: v for k, v in raw.items() if k not in ("category", "status", "id")}
+            if raw.get("jewelleryCategory"):
+                details["category"] = raw["jewelleryCategory"]
+            details.update(supplierName=receipt.supplier_name, voucherNumber=receipt.receipt_number)
+            serializer = JewelleryStockSerializer(stock, data=details, partial=True)
+            if serializer.is_valid():
+                stock = serializer.save()
             StockMovement.objects.create(
                 category="jewellery",
                 item_id=str(stock.pk),
@@ -341,6 +436,9 @@ def create_operations_resource(resource, payload):
         extra = dict(data.get("extra") or {})
         if data.get("supplierInvoiceNumber"):
             extra["supplierInvoiceNumber"] = data["supplierInvoiceNumber"]
+        for key in ("taxAmount", "gstPercent", "subtotal"):
+            if data.get(key) not in (None, ""):
+                extra[key] = data[key]
         raw_lines = data.get("lines") if isinstance(data.get("lines"), list) else None
         raw_items = data.get("items") if isinstance(data.get("items"), list) else None
         items_list = raw_items or [
@@ -373,6 +471,7 @@ def create_operations_resource(resource, payload):
             extra["createdStockIds"] = created_stock_ids
             receipt.extra = extra
             receipt.save(update_fields=["extra", "updated_at"])
+        post_purchase_to_party(receipt)
         return PurchaseReceiptSerializer(receipt).data
 
     if resource == "returns":
@@ -773,11 +872,11 @@ def record_supplier_payment(supplier_pk, payload):
     supplier.balance_due = max(Decimal("0.00"), supplier.balance_due - amount)
     supplier.save(update_fields=["balance_due", "updated_at"])
 
-    party = PartyAccount.objects.active().filter(name__iexact=supplier.name).first()
+    party = party_for_supplier(supplier)
     PartyLedgerEntry.objects.create(
         voucher_no=voucher_no,
         party=party,
-        party_name=supplier.name,
+        party_name=party.name if party else supplier.name,
         party_type=party.party_type if party else "BULLION_SUPPLIER",
         entry_date=payment_date,
         category="SUPPLIER_PAYMENT",

@@ -362,3 +362,34 @@ class PostedFinanceSource(TimeStampedModel):
 
     def __str__(self):
         return f"{self.source_kind}:{self.source_id}"
+
+
+class SupplierRateBooking(ActiveModel):
+    """Gold booked by phone with a supplier at the rate of that moment
+    ("bhav booking"). Several bookings are collected together later and
+    received as one purchase bill."""
+
+    class Status(models.TextChoices):
+        BOOKED = "BOOKED", "Booked"
+        COLLECTED = "COLLECTED", "Collected"
+        CANCELLED = "CANCELLED", "Cancelled"
+
+    booking_number = models.CharField(max_length=80, unique=True, db_index=True)
+    supplier = models.ForeignKey(Supplier, null=True, blank=True, on_delete=models.SET_NULL, related_name="rate_bookings")
+    supplier_name = models.CharField(max_length=180, blank=True, default="")
+    metal_type = models.CharField(max_length=120, blank=True, default="24K Fine Gold")
+    purity_percentage = models.DecimalField(max_digits=6, decimal_places=2, default=99.9)
+    weight_grams = WeightField()
+    rate_per_gram = MoneyField()
+    amount = MoneyField()
+    booked_at = models.DateTimeField(db_index=True)
+    status = models.CharField(max_length=20, choices=Status.choices, default=Status.BOOKED, db_index=True)
+    purchase = models.ForeignKey(PurchaseReceipt, null=True, blank=True, on_delete=models.SET_NULL, related_name="rate_bookings")
+    notes = models.TextField(blank=True, default="")
+    extra = models.JSONField(default=dict, blank=True)
+
+    class Meta:
+        ordering = ["-booked_at", "-id"]
+
+    def __str__(self):
+        return self.booking_number

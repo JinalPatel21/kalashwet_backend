@@ -231,6 +231,20 @@ def available_resources():
     cash_qs = PartyLedgerEntry.objects.active().filter(payment_mode__icontains="cash")
     credits = float(cash_qs.filter(transaction_type="CREDIT").aggregate(total=Sum("amount"))["total"] or 0)
     debits = float(cash_qs.filter(transaction_type="DEBIT").aggregate(total=Sum("amount"))["total"] or 0)
+    bullion_batches = [
+        {
+            "id": str(b.pk),
+            "batchNumber": b.batch_number,
+            "metalType": b.metal_type,
+            "purityPercentage": float(b.purity_percentage or 0),
+            "weightGrams": round(float(b.weight_grams or 0), 3),
+            "fineWeightGrams": round(float(b.fine_weight_grams or 0), 3),
+            "ratePerGram": float(b.rate_per_gram or 0),
+            "supplierName": b.supplier_name or "",
+            "location": b.location or "",
+        }
+        for b in bullion.filter(weight_grams__gt=0.0001).order_by("created_at", "pk")
+    ]
     return {
         "goldGrams": round(gold, 3),
         "scrapGoldGrams": round(scrap, 3),
@@ -238,6 +252,7 @@ def available_resources():
         "diamondPieces": pieces,
         "cashInDrawer": round(max(0.0, credits - debits), 2),
         "bullionBatchesCount": bullion.count(),
+        "bullionBatches": bullion_batches,
         "diamondPacketsCount": diamonds.count(),
     }
 
@@ -365,13 +380,13 @@ class StockRuleError(ValueError):
     """A stock request that breaks a rule; the message is shown to staff."""
 
 
-def issue_bullion(grams, reference_number="", note="", movement_type="FACTORY_ISSUE"):
-    """Deduct `grams` of bullion across lots (oldest first) and log movements.
+def issue_bullion(grams, reference_number="", note="", movement_type="FACTORY_ISSUE", batch_id=None):
+    """Deduct `grams` of bullion (from a chosen batch or FIFO oldest first) and log movements.
 
     Must run inside a transaction. Fine weight is reduced in proportion to
     each lot's purity rather than gram-for-gram, so 22K bullion keeps a
     correct fine balance. Raises InsufficientStock (nothing is deducted) if
-    the lots together hold less than requested.
+    the chosen batch or total vault holds less than requested.
     """
     from decimal import Decimal
 
@@ -380,14 +395,30 @@ def issue_bullion(grams, reference_number="", note="", movement_type="FACTORY_IS
     grams = Decimal(str(grams))
     if grams <= 0:
         return []
-    lots = list(
-        BullionStock.objects.active().select_for_update()
-        .exclude(status__in=["EXHAUSTED", "SOLD", SCRAP_STATUS, REFINED_STATUS]).filter(weight_grams__gt=0)
-        .order_by("created_at", "pk")
-    )
-    available = sum((lot.weight_grams for lot in lots), Decimal("0"))
-    if grams > available:
-        raise InsufficientStock(f"Insufficient bullion stock: {grams:.3f} g requested, {available:.3f} g available.")
+    if batch_id not in (None, ""):
+        batch_ref = str(batch_id).strip()
+        q = Q(batch_number=batch_ref)
+        if batch_ref.isdigit():
+            q |= Q(pk=int(batch_ref))
+        lot = BullionStock.objects.active().select_for_update().filter(q).first()
+        if lot is None:
+            raise StockRuleError("Selected gold bullion batch was not found in the vault.")
+        if lot.status in NOT_USABLE_BULLION:
+            raise StockRuleError(f"Batch {lot.batch_number} ({lot.status}) is not usable vault stock.")
+        if grams > lot.weight_grams:
+            raise InsufficientStock(
+                f"Batch {lot.batch_number} has {lot.weight_grams:.3f} g available; {grams:.3f} g requested."
+            )
+        lots = [lot]
+    else:
+        lots = list(
+            BullionStock.objects.active().select_for_update()
+            .exclude(status__in=["EXHAUSTED", "SOLD", SCRAP_STATUS, REFINED_STATUS]).filter(weight_grams__gt=0)
+            .order_by("created_at", "pk")
+        )
+        available = sum((lot.weight_grams for lot in lots), Decimal("0"))
+        if grams > available:
+            raise InsufficientStock(f"Insufficient bullion stock: {grams:.3f} g requested, {available:.3f} g available.")
 
     remaining = grams
     movements = []

@@ -1,5 +1,5 @@
 from django.urls import path
-from operations.views import OperationsView
+from operations.views import OperationsView, SupplierRateBookingView
 
 urlpatterns = [
     path("", OperationsView.as_view(action="desk"), name="operations-desk"),
@@ -38,6 +38,9 @@ urlpatterns = [
         OperationsView.as_view(resource="suppliers", action="supplier_payment"),
         name="operations-supplier-payments",
     ),
+    path("rate-bookings", SupplierRateBookingView.as_view(), name="operations-rate-bookings"),
+    path("rate-bookings/collect", SupplierRateBookingView.as_view(action="collect"), name="operations-rate-bookings-collect"),
+    path("rate-bookings/<str:pk>/cancel", SupplierRateBookingView.as_view(), name="operations-rate-booking-cancel"),
     path("purchases", OperationsView.as_view(resource="purchases"), name="operations-purchases"),
     path(
         "purchases/receive",

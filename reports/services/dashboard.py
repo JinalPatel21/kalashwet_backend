@@ -7,6 +7,7 @@ from billing.models import TaxInvoice
 from core.services.rates import get_rates_dict
 from designs.models import Design
 from inventory.models import BullionStock, DiamondLot, JewelleryStock
+from orders.costing import order_cost_breakdown
 from inventory.serializers import (
     BullionStockSerializer,
     DiamondLotSerializer,
@@ -89,6 +90,18 @@ def _cost_split(total_cost, item_gold_hint=0.0, item_dia_hint=0.0, wages=0.0, ha
     }
 
 
+def _line_cost(item):
+    """Cost of an invoice line: the stock piece's current cost when the line
+    is a piece from stock (so later cost corrections count), else the cost
+    saved on the line."""
+    stock_id = str(item.get("stockId") or "")
+    if stock_id.isdigit():
+        piece = JewelleryStock.objects.filter(pk=int(stock_id)).only("cost_price").first()
+        if piece is not None and float(piece.cost_price or 0) > 0:
+            return float(piece.cost_price)
+    return float(item.get("costPrice") or 0)
+
+
 def _order_sale_and_cost(order, linked_invoice=None):
     meta = order.metadata or {}
     wf = order.workflow or {}
@@ -109,8 +122,18 @@ def _order_sale_and_cost(order, linked_invoice=None):
     gold_hint = sum(float(it.get("goldValue") or 0) for it in inv_items if isinstance(it, dict))
     dia_hint = sum(float(it.get("diamondValue") or 0) for it in inv_items if isinstance(it, dict))
 
-    direct_cost = float(order.cost_amount or 0)
-    components = _cost_split(direct_cost, gold_hint, dia_hint, wages, hallmarking, courier)
+    cost = order_cost_breakdown(order)
+    direct_cost = cost["total"]
+    if cost["source"] == "tracked":
+        # Real figures: gold/diamonds at purchase rates plus karigar labour.
+        components = {
+            "goldAndWages": round(cost["gold"] + cost["making"] + cost["setting"], 2),
+            "diamonds": cost["diamonds"],
+            "hallmarking": cost["hallmark"],
+            "courier": cost["courier"],
+        }
+    else:
+        components = _cost_split(direct_cost, gold_hint, dia_hint, wages, hallmarking, courier)
     return round(sale_price, 2), round(direct_cost, 2), components
 
 
@@ -158,7 +181,7 @@ def build_profit_loss(query=None):
             gold_hint = sum(float(it.get("goldValue") or 0) for it in items)
             dia_hint = sum(float(it.get("diamondValue") or 0) for it in items)
             wages_hint = sum(float(it.get("makingCharges") or 0) for it in items)
-            explicit_cost = float(meta.get("directCost") or sum(float(it.get("costPrice") or 0) for it in items))
+            explicit_cost = float(meta.get("directCost") or sum(_line_cost(it) for it in items))
             direct_cost = round(explicit_cost, 2)
             split = _cost_split(direct_cost, gold_hint, dia_hint, wages_hint, 0.0, 0.0)
 
@@ -219,6 +242,7 @@ def build_profit_loss(query=None):
             "salePrice": sale_price,
             "directCost": direct_cost,
             "costComponents": components,
+            "costDetail": order_cost_breakdown(o),
             "profit": profit,
             "marginPercent": margin_pct,
         })
@@ -334,9 +358,22 @@ def _enrich_diamond_row(row):
     }
 
 
-def build_dashboard_summary():
+def _view_date(value):
+    """The day the dashboard shows: a valid past date, else today."""
+    real_today = date.today()
+    try:
+        chosen = date.fromisoformat(str(value or "")[:10])
+    except ValueError:
+        return real_today
+    return min(chosen, real_today)
+
+
+def build_dashboard_summary(on_date=None):
+    """Dashboard for one day (default today). Day figures - cash in/out,
+    orders due, gold issued/returned, daybook entries - follow the chosen
+    day; stock, receivables and balances are always current."""
     rates = get_rates_dict()
-    today_dt = date.today()
+    today_dt = _view_date(on_date)
     today_str = today_dt.isoformat()
     today_formatted = today_dt.strftime("%A, %B ") + str(today_dt.day) + today_dt.strftime(", %Y")
 
@@ -387,6 +424,7 @@ def build_dashboard_summary():
     gold_returned_today = round(
         sum(
             float(row.finished_weight_grams or 0) + float(row.scrap_weight_grams or 0)
+            + float((row.extra or {}).get("unusedGoldGrams") or 0)
             for row in ledgers
             if str(row.entry_date or "")[:10] == today_str and row.category == "GOLD_RETURN"
         ),
@@ -462,6 +500,7 @@ def build_dashboard_summary():
         "today": {
             "date": today_str,
             "formatted": today_formatted,
+            "isPastDate": today_dt < date.today(),
             "cashFlow": {
                 "inflow": today_inward,
                 "outflow": today_outward,

@@ -42,6 +42,8 @@ class JewelleryStockSerializer(_ExtraMixin, serializers.ModelSerializer):
     def to_internal_value(self, data):
         known = set(self.Meta.fields) - {"id", "createdAt"}
         clean, extra = self._split_extra(data, known)
+        if not clean.get("supplierName") and extra.get("supplier"):
+            clean["supplierName"] = extra["supplier"]
         validated = super().to_internal_value(clean)
         if extra:
             validated["extra"] = extra
@@ -87,6 +89,8 @@ class BullionStockSerializer(_ExtraMixin, serializers.ModelSerializer):
     def to_internal_value(self, data):
         known = set(self.Meta.fields) - {"id", "createdAt"}
         clean, extra = self._split_extra(data, known)
+        if not clean.get("supplierName") and extra.get("supplier"):
+            clean["supplierName"] = extra["supplier"]
         validated = super().to_internal_value(clean)
         if extra:
             validated["extra"] = extra
@@ -136,6 +140,8 @@ class DiamondLotSerializer(_ExtraMixin, serializers.ModelSerializer):
     def to_internal_value(self, data):
         known = set(self.Meta.fields) - {"id", "createdAt"}
         clean, extra = self._split_extra(data, known)
+        if not clean.get("supplierName") and extra.get("supplier"):
+            clean["supplierName"] = extra["supplier"]
         validated = super().to_internal_value(clean)
         if extra:
             validated["extra"] = extra
@@ -157,6 +163,8 @@ class DiamondLotSerializer(_ExtraMixin, serializers.ModelSerializer):
         for k in ("totalCarats", "availableCarats", "ratePerCarat"):
             data[k] = float(data[k] or 0)
         merged = self._merge_extra(instance, data)
+        if not merged.get("supplier") and merged.get("supplierName"):
+            merged["supplier"] = merged["supplierName"]
         merged.setdefault("diamondType", merged.get("classification") or "Moissanite")
         merged.setdefault("totalPieces", merged.get("pieces") or 0)
         merged.setdefault(

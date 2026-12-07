@@ -99,3 +99,33 @@ class OperationsView(ERPAPIView):
         if not delete_operations_resource(self.resource, pk):
             return self.error("Record not found", status=404)
         return self.respond({"id": str(pk)}, "Deleted")
+
+
+class SupplierRateBookingView(ERPAPIView):
+    """GET list / POST book; POST .../collect; PATCH .../<pk>/cancel."""
+    erp_module = "OPERATIONS"
+    erp_permission_key = "OPERATIONS"
+    action = None
+
+    def get(self, request, pk=None):
+        from operations.rate_bookings import list_bookings
+        return self.respond(list_bookings(request.query_params.get("status") or None))
+
+    def post(self, request, pk=None):
+        from operations.rate_bookings import collect_bookings, create_booking
+        try:
+            if self.action == "collect":
+                return self.respond(collect_bookings(request.data), "Gold collected and purchase bill saved", status=201)
+            return self.respond(create_booking(request.data), "Rate booked", status=201)
+        except ValueError as exc:
+            return self.error(str(exc), status=400)
+
+    def patch(self, request, pk=None):
+        from operations.rate_bookings import cancel_booking
+        try:
+            booking = cancel_booking(pk)
+        except ValueError as exc:
+            return self.error(str(exc), status=400)
+        if not booking:
+            return self.error("Booking not found", status=404)
+        return self.respond(booking, "Booking cancelled")

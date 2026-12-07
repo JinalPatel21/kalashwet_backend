@@ -26,19 +26,26 @@ def _party_ledger_qs(party):
 
 def balance_for_party(party):
     entries = list(_party_ledger_qs(party).values(
-        "transaction_type", "gold_weight_grams", "diamond_carats", "diamond_pieces", "amount"
+        "transaction_type", "gold_weight_grams", "diamond_carats", "diamond_pieces", "amount", "category"
     ))
     is_customer = str(getattr(party, "party_type", "") or "").upper() == "CUSTOMER"
+    # Dealers: the gold / stones on their purchase bills are what we bought
+    # from them, so those count up (shown as "Bought" on the card).
+    is_dealer = str(getattr(party, "party_type", "") or "").upper() in ("DIAMOND_SUPPLIER", "BULLION_SUPPLIER")
 
     def net(field, debit_positive=True):
         if debit_positive:
             return sum(float(row[field] or 0) * (-1 if row["transaction_type"] == "CREDIT" else 1) for row in entries)
         return sum(float(row[field] or 0) * (1 if row["transaction_type"] == "CREDIT" else -1) for row in entries)
 
+    # Value of everything bought from a dealer (purchase bills incl. GST).
+    bought_value = sum(float(row["amount"] or 0) for row in entries
+                       if row["category"] == "PURCHASE_BILL" and row["transaction_type"] == "CREDIT") if is_dealer else 0.0
     return {
-        "gold": round(net("gold_weight_grams", debit_positive=not is_customer), 3),
-        "diaCts": round(net("diamond_carats", debit_positive=not is_customer), 3),
-        "diaPcs": int(net("diamond_pieces", debit_positive=not is_customer)),
+        "boughtValue": round(bought_value, 2),
+        "gold": round(net("gold_weight_grams", debit_positive=not (is_customer or is_dealer)), 3),
+        "diaCts": round(net("diamond_carats", debit_positive=not (is_customer or is_dealer)), 3),
+        "diaPcs": int(net("diamond_pieces", debit_positive=not (is_customer or is_dealer))),
         "cash": round(net("amount", debit_positive=not is_customer), 2),
     }
 
@@ -111,6 +118,7 @@ def bal_fields(party):
         "currentDiamondBalanceCts": current["diaCts"],
         "currentDiamondBalancePcs": current["diaPcs"],
         "currentLedgerBalanceCash": current["cash"],
+        "totalPurchasedValue": current.get("boughtValue", 0.0),
     }
     if str(party.party_type or "").upper() == "CUSTOMER":
         base.update(_customer_summary(party))

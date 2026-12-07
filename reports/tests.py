@@ -1,4 +1,4 @@
-from django.test import SimpleTestCase
+from django.test import SimpleTestCase, TestCase
 from django.urls import resolve
 
 from reports.services.dashboard import _cost_split, _effective_revenue, _in_range, _parse_range
@@ -39,3 +39,22 @@ class ReportsTests(SimpleTestCase):
     def test_report_urls_resolve_under_v1(self):
         for path in ("/v1/dashboard", "/v1/ca/gstr1", "/v1/profit-loss"):
             self.assertIsNotNone(resolve(path).func)
+
+
+class DashboardDateTests(TestCase):
+    def test_dashboard_for_a_past_day(self):
+        from datetime import date, timedelta
+
+        from karigar.models import PartyLedgerEntry
+        from reports.services.dashboard import build_dashboard_summary
+
+        past = (date.today() - timedelta(days=3)).isoformat()
+        PartyLedgerEntry.objects.create(voucher_no="V1", entry_date=past, category="GOLD_ISSUE",
+                                        transaction_type="DEBIT", gold_weight_grams=5)
+        day = build_dashboard_summary(past)["today"]
+        self.assertEqual((day["date"], day["isPastDate"], day["workshop"]["goldIssuedGrams"]), (past, True, 5.0))
+        today = build_dashboard_summary()["today"]
+        self.assertEqual((today["isPastDate"], today["workshop"]["goldIssuedGrams"]), (False, 0))
+        future = (date.today() + timedelta(days=2)).isoformat()
+        self.assertEqual(build_dashboard_summary(future)["today"]["date"], date.today().isoformat())
+        self.assertEqual(build_dashboard_summary("not-a-date")["today"]["date"], date.today().isoformat())

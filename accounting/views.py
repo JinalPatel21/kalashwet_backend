@@ -239,6 +239,9 @@ class RozmelView(ERPAPIView):
         data = build_rozmel_summary(
             selected_date=request.query_params.get("date"),
             mode=request.query_params.get("mode", "ALL"),
+            date_from=request.query_params.get("from"),
+            date_to=request.query_params.get("to"),
+            all_dates=request.query_params.get("all") in ("1", "true", "True"),
         )
         return Response({"success": True, "data": data})
 

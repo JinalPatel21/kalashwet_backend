@@ -18,7 +18,7 @@ class DashboardView(ERPAPIView):
     erp_permission_key = "OVERVIEW"
 
     def get(self, request):
-        return self.respond(build_dashboard_summary())
+        return self.respond(build_dashboard_summary(request.query_params.get("date")))
 
 
 class CAView(ERPAPIView):

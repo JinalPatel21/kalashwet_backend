@@ -15,8 +15,36 @@ def cash(value):
     return "cash" in str(value or "Cash").lower()
 
 
-def build_rozmel_summary(selected_date=None, mode="ALL"):
-    selected = selected_date or date.today().isoformat()
+# Ledger entries that move gold, diamonds or a bill amount on the party's
+# khata but no money: they never belong in the cashbook.
+NON_CASH_CATEGORIES = {
+    "LABOUR_MAKING_BILL", "GOLD_ISSUE", "GOLD_RETURN", "DIAMOND_ISSUE", "DIAMOND_RETURN",
+    "FINISHED_GOODS_SALE", "PURCHASE_BILL",
+}
+
+
+def _iso(value):
+    text = str(value or "").strip()[:10]
+    try:
+        return date.fromisoformat(text).isoformat()
+    except ValueError:
+        return ""
+
+
+def build_rozmel_summary(selected_date=None, mode="ALL", date_from=None, date_to=None, all_dates=False):
+    """Cashbook for one day, or for a range when date_from/date_to (or
+    all_dates) is given. Opening balance is everything before the first day."""
+    today = date.today().isoformat()
+    selected = _iso(selected_date) or today
+    if all_dates:
+        start, end = "", today
+    elif _iso(date_from) or _iso(date_to):
+        start = _iso(date_from) or _iso(date_to)
+        end = _iso(date_to) or start
+        if start > end:
+            start, end = end, start
+    else:
+        start = end = selected
     credits = []
     debits = []
 
@@ -25,7 +53,7 @@ def build_rozmel_summary(selected_date=None, mode="ALL"):
         a = float(row.amount or 0)
         typ = row.transaction_type
         cat = row.category or ""
-        if a <= 0 or cat == "LABOUR_MAKING_BILL":
+        if a <= 0 or cat in NON_CASH_CATEGORIES:
             continue
         is_credit = typ == "CREDIT" or cat in ("CASH_RECEIVED", "ROZMEL_AAVAK")
         is_debit = typ == "DEBIT" or cat in ("CASH_PAID", "ROZMEL_JAVAK")
@@ -84,10 +112,12 @@ def build_rozmel_summary(selected_date=None, mode="ALL"):
                 "isCash": cash(row.payment_mode),
             })
 
-    opening_cash = sum(x["amount"] * (1 if x in credits else -1) for x in credits + debits if x["date"] < selected and x["isCash"])
-    opening_bank = sum(x["amount"] * (1 if x in credits else -1) for x in credits + debits if x["date"] < selected and not x["isCash"])
-    c = [x for x in credits if x["date"] == selected]
-    d = [x for x in debits if x["date"] == selected]
+    credit_ids = {id(x) for x in credits}
+    opening_cash = sum(x["amount"] * (1 if id(x) in credit_ids else -1) for x in credits + debits if x["date"] < start and x["isCash"])
+    opening_bank = sum(x["amount"] * (1 if id(x) in credit_ids else -1) for x in credits + debits if x["date"] < start and not x["isCash"])
+    in_range = lambda x: start <= x["date"] <= end  # noqa: E731
+    c = [x for x in credits if in_range(x)]
+    d = [x for x in debits if in_range(x)]
     if mode == "CASH":
         c = [x for x in c if x["isCash"]]
         d = [x for x in d if x["isCash"]]
@@ -102,7 +132,8 @@ def build_rozmel_summary(selected_date=None, mode="ALL"):
     td = sum(x["amount"] for x in d)
     dates = sorted({x["date"] for x in credits + debits if x["date"]} | {date.today().isoformat()}, reverse=True)
     return {
-        "date": selected,
+        "date": selected if start == end else end,
+        "range": {"from": start, "to": end, "all": bool(all_dates), "singleDay": start == end},
         "modeFilter": mode,
         "balances": {
             "opening": {"cash": opening_cash, "bank": opening_bank, "total": opening_cash + opening_bank},
@@ -119,7 +150,7 @@ def build_rozmel_summary(selected_date=None, mode="ALL"):
         "javakList": d,
         "combinedFeed": sorted(
             [dict(x, type="AAVAK_CREDIT") for x in c] + [dict(x, type="JAVAK_DEBIT") for x in d],
-            key=lambda x: x.get("id", ""),
+            key=lambda x: (x.get("date", ""), x.get("id", "")),
             reverse=True,
         ),
         "availableDates": dates,

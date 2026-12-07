@@ -9,6 +9,7 @@ from karigar.models import PartyLedgerEntry
 from orders.models import JobCard, ManufacturingOrder
 from orders.serializer import JobCardSerializer
 from inventory.services import StockRuleError
+from orders.costing import order_cost_breakdown
 from orders.utils import (
     build_invoice_items_from_order,
     find_manufacturing_order,
@@ -16,6 +17,144 @@ from orders.utils import (
     save_manufacturing_order,
     update_job_card_stage,
 )
+
+
+def _build_order_history(instance):
+    """Complete audit dossier for one order: batches, diamond lots, karigar vouchers, movements, stock & invoice."""
+    from django.db.models import Q
+    from billing.models import TaxInvoice
+    from inventory.models import BullionStock, DiamondLot, JewelleryStock, StockMovement
+    from inventory.services import material_sources
+
+    payload = order_payload(instance)
+    workflow = dict(instance.workflow or {})
+    factory_data = dict(workflow.get("factoryData") or workflow.get("factoryIssue") or {})
+    stock_data = dict(workflow.get("stockData") or workflow.get("stockInward") or {})
+    ref = instance.order_number
+
+    movements_qs = StockMovement.objects.filter(reference_number=ref).order_by("created_at", "id")
+    bullion_ids = [int(m.item_id) for m in movements_qs if m.category == "bullion" and str(m.item_id).isdigit()]
+    diamond_ids = [int(m.item_id) for m in movements_qs if m.category == "diamonds" and str(m.item_id).isdigit()]
+    jewel_ids = [int(m.item_id) for m in movements_qs if m.category == "jewellery" and str(m.item_id).isdigit()]
+
+    bullion_map = {str(b.pk): b for b in BullionStock.objects.filter(pk__in=bullion_ids)}
+    diamond_map = {str(d.pk): d for d in DiamondLot.objects.filter(pk__in=diamond_ids)}
+    jewel_map = {str(j.pk): j for j in JewelleryStock.objects.filter(pk__in=jewel_ids)}
+
+    movements = []
+    for m in movements_qs:
+        meta = {}
+        if m.category == "bullion" and m.item_id in bullion_map:
+            b = bullion_map[m.item_id]
+            meta = {
+                "batchNumber": b.batch_number,
+                "metalType": b.metal_type,
+                "purityPercentage": float(b.purity_percentage),
+                "supplierName": b.supplier_name or "",
+                "ratePerGram": float(b.rate_per_gram or 0),
+                "voucherNumber": b.voucher_number or "",
+            }
+        elif m.category == "diamonds" and m.item_id in diamond_map:
+            d = diamond_map[m.item_id]
+            meta = {
+                "lotNumber": d.lot_number,
+                "classification": d.classification,
+                "shape": d.shape,
+                "sieveSize": d.sieve_size,
+                "color": d.color,
+                "clarity": d.clarity,
+                "ratePerCarat": float(d.rate_per_carat or 0),
+            }
+        elif m.category == "jewellery" and m.item_id in jewel_map:
+            j = jewel_map[m.item_id]
+            meta = {
+                "sku": j.sku,
+                "tagNumber": j.tag_number,
+                "title": j.title,
+                "goldPurity": j.gold_purity,
+                "hallmarkNumber": j.hallmark_number,
+                "location": j.location,
+                "status": j.status,
+            }
+        movements.append({
+            "id": str(m.pk),
+            "category": m.category,
+            "itemId": m.item_id,
+            "skuOrLot": m.sku_or_lot,
+            "movementType": m.movement_type,
+            "weightDelta": float(m.weight_delta),
+            "caratsDelta": float(m.carats_delta),
+            "referenceNumber": m.reference_number,
+            "note": m.note,
+            "createdAt": m.created_at.isoformat() if m.created_at else "",
+            "itemInfo": meta,
+        })
+
+    ledger_qs = (
+        PartyLedgerEntry.objects.active()
+        .filter(Q(order_id=str(instance.pk)) | Q(description__icontains=ref))
+        .order_by("entry_date", "id")
+    )
+    ledger_entries = [{
+        "id": str(entry.pk),
+        "voucherNo": entry.voucher_no,
+        "entryDate": entry.entry_date,
+        "createdAt": entry.created_at.isoformat() if entry.created_at else "",
+        "partyName": entry.party_name,
+        "partyType": entry.party_type,
+        "category": entry.category,
+        "transactionType": entry.transaction_type,
+        "goldWeightGrams": float(entry.gold_weight_grams),
+        "finishedWeightGrams": float(entry.finished_weight_grams),
+        "scrapWeightGrams": float(entry.scrap_weight_grams),
+        "goldLossGrams": float(entry.gold_loss_grams),
+        "goldPurity": entry.gold_purity,
+        "bhavRatePerGram": float(entry.bhav_rate_per_gram),
+        "diamondCarats": float(entry.diamond_carats),
+        "diamondPieces": int(entry.diamond_pieces),
+        "amount": float(entry.amount),
+        "makingAmount": float(entry.making_amount),
+        "settingAmount": float(entry.setting_amount),
+        "paymentMode": entry.payment_mode,
+        "description": entry.description,
+        "extra": entry.extra or {},
+    } for entry in ledger_qs]
+
+    stock_id = str(stock_data.get("stockId") or "")
+    stock_obj = JewelleryStock.objects.active().filter(pk=int(stock_id)).first() if stock_id.isdigit() else None
+    invoice_id = str(workflow.get("invoiceId") or "")
+    invoice_obj = (
+        TaxInvoice.objects.active().filter(pk=int(invoice_id)).first()
+        if invoice_id.isdigit()
+        else (TaxInvoice.objects.active().filter(order_number=ref).first())
+    )
+
+    return {
+        "order": payload,
+        "materialSources": material_sources(ref, diamonds_set_carats=factory_data.get("diamondCarats")),
+        "costBreakdown": order_cost_breakdown(instance),
+        "movements": movements,
+        "ledgerEntries": ledger_entries,
+        "jobCards": JobCardSerializer(JobCard.objects.active().filter(order=instance), many=True).data,
+        "stockItem": {
+            "id": str(stock_obj.pk),
+            "sku": stock_obj.sku,
+            "tagNumber": stock_obj.tag_number,
+            "hallmarkNumber": stock_obj.hallmark_number,
+            "location": stock_obj.location,
+            "status": stock_obj.status,
+            "costPrice": float(stock_obj.cost_price),
+            "sellingPrice": float(stock_obj.selling_price),
+        } if stock_obj else None,
+        "invoice": {
+            "id": str(invoice_obj.pk),
+            "invoiceNumber": invoice_obj.invoice_number,
+            "invoiceDate": invoice_obj.invoice_date,
+            "status": invoice_obj.status,
+            "totalAmount": float(invoice_obj.total_amount),
+            "paidAmount": float(invoice_obj.paid_amount),
+        } if invoice_obj else None,
+    }
 
 
 def _finite(value):
@@ -59,7 +198,11 @@ class ERPOrdersView(ERPAPIView):
         queryset = ManufacturingOrder.objects.active()
         if pk:
             item = find_manufacturing_order(pk)
-            return self.respond(order_payload(item)) if item else self.error("Order not found.", 404)
+            if not item:
+                return self.error("Order not found.", 404)
+            if self.action == "history":
+                return self.respond(_build_order_history(item))
+            return self.respond(order_payload(item))
         rows = [order_payload(x) for x in queryset]
         return Response({"success": True, "count": len(rows), "orders": rows, "data": rows})
 
@@ -135,28 +278,84 @@ class ERPOrdersView(ERPAPIView):
             return self.error(message, 409, **extra)
 
         if action == "issue-factory":
+            from inventory.models import BullionStock
+            from inventory.services import issue_bullion, purity_for_karat
+
             instance.status = "IN_FACTORY_PRODUCTION"
             raw_gold_wt = max(0.0, _finite(body.get("issuedGoldWeight") or 0))
+            target_purity_label = body.get("purity") or instance.purity or "18K"
+            bullion_batch_id = str(body.get("bullionBatchId") or "").strip()
+            conversion_mode = str(body.get("purityConversionMode") or "DIRECT").strip().upper()
             dia_items = body.get("diamondItems") or []
             dia_cts = _finite(body.get("issuedDiamondCarats") or body.get("diamondCarats") or sum(_finite(i.get("carats") or 0) for i in dia_items))
             dia_pcs = int(_finite(body.get("issuedDiamondPieces") or body.get("diamondPieces") or sum(_finite(i.get("pieces") or 0) for i in dia_items)))
+
+            gold_wt = Decimal(str(raw_gold_wt))
+            vault_deduct_wt = gold_wt
+            fine_gold_wt = gold_wt
+            selected_batch = None
+            if bullion_batch_id:
+                selected_batch = (
+                    BullionStock.objects.active().filter(pk=int(bullion_batch_id)).first()
+                    if bullion_batch_id.isdigit()
+                    else BullionStock.objects.active().filter(batch_number=bullion_batch_id).first()
+                )
+
+            target_pct_str = purity_for_karat(target_purity_label)
+            if target_pct_str:
+                target_pct = Decimal(target_pct_str)
+            else:
+                import re
+                m_pct = re.search(r"(\d+(?:\.\d+)?)\s*%", str(target_purity_label))
+                target_pct = Decimal(m_pct.group(1)) if m_pct else Decimal("100")
+
+            if gold_wt > 0:
+                fine_gold_wt = (gold_wt * target_pct / Decimal("100")).quantize(Decimal("0.001"))
+                if conversion_mode == "CONVERT_TO_BATCH" and selected_batch is not None:
+                    batch_pct = Decimal(str(selected_batch.purity_percentage or 99.9))
+                    if batch_pct > 0:
+                        vault_deduct_wt = (fine_gold_wt * Decimal("100") / batch_pct).quantize(Decimal("0.001"))
+                else:
+                    conversion_mode = "DIRECT"
+
+            karigar_name = body.get("karigarName") or "Workshop Karigar"
+            karigar_id = str(body.get("karigarId") or "")
             workflow["factoryData"] = {
                 **body,
                 "issuedGoldWeight": raw_gold_wt,
+                "deductedVaultGoldGrams": float(vault_deduct_wt),
+                "fineGoldGrams": float(fine_gold_wt),
+                "bullionBatchId": str(selected_batch.pk) if selected_batch else bullion_batch_id,
+                "bullionBatchNumber": selected_batch.batch_number if selected_batch else "",
+                "bullionBatchPurity": float(selected_batch.purity_percentage) if selected_batch else None,
+                "purityConversionMode": conversion_mode,
                 "issuedDiamondCarats": round(dia_cts, 3),
                 "diamondCarats": round(dia_cts, 3),
                 "issuedDiamondPieces": dia_pcs,
                 "diamondPieces": dia_pcs,
                 "issuedAt": now_ts,
             }
-            gold_wt = Decimal(str(raw_gold_wt))
-            karigar_name = body.get("karigarName") or "Workshop Karigar"
-            karigar_id = str(body.get("karigarId") or "")
             if gold_wt > 0:
-                from inventory.services import issue_bullion
+                issue_note = f"Issued to {karigar_name}"
+                if conversion_mode == "CONVERT_TO_BATCH" and selected_batch is not None:
+                    issue_note = (
+                        f"Issued to {karigar_name} ({raw_gold_wt:.3f}g {target_purity_label} "
+                        f"= {vault_deduct_wt:.3f}g {selected_batch.purity_percentage}%)"
+                    )
                 issue_bullion(
-                    gold_wt, reference_number=instance.order_number, note=f"Issued to {karigar_name}",
+                    vault_deduct_wt,
+                    reference_number=instance.order_number,
+                    note=issue_note,
+                    batch_id=bullion_batch_id or None,
                 )
+                ledger_extra = {
+                    "vaultDeductedGrams": float(vault_deduct_wt),
+                    "fineGoldGrams": float(fine_gold_wt),
+                    "purityConversionMode": conversion_mode,
+                }
+                if selected_batch is not None:
+                    ledger_extra["batchNumber"] = selected_batch.batch_number
+                    ledger_extra["batchPurity"] = float(selected_batch.purity_percentage)
                 PartyLedgerEntry.objects.create(
                     voucher_no=make_code("KAR-ISS"),
                     party_id=int(karigar_id) if karigar_id.isdigit() else None,
@@ -166,10 +365,16 @@ class ERPOrdersView(ERPAPIView):
                     category="GOLD_ISSUE",
                     transaction_type="DEBIT",
                     gold_weight_grams=gold_wt,
-                    gold_purity=body.get("purity") or instance.purity or "18K",
+                    gold_purity=target_purity_label,
                     order_id=str(instance.pk),
                     design_number=instance.design_number,
-                    description=f"Gold issued for {instance.order_number}",
+                    description=(
+                        f"Gold issued for {instance.order_number} "
+                        f"({raw_gold_wt:.3f}g {target_purity_label} from {selected_batch.batch_number})"
+                        if selected_batch is not None
+                        else f"Gold issued for {instance.order_number}"
+                    ),
+                    extra=ledger_extra,
                 )
 
             from inventory.services import issue_diamonds
@@ -358,7 +563,8 @@ class ERPOrdersView(ERPAPIView):
                 gross_weight_grams=Decimal(str(_finite(factory_data.get("returnedGrossWeight") or meta_specs.get("grossWeightGrams") or 0))),
                 net_weight_grams=Decimal(str(_finite(factory_data.get("returnedGoldWeight") or meta_specs.get("netWeightGrams") or 0))),
                 diamond_carats=Decimal(str(_finite(factory_data.get("diamondCarats") or meta_specs.get("diamondCarats") or 0))),
-                cost_price=instance.cost_amount or Decimal(str(materials["materialCost"])),
+                # Full cost of the piece: gold & diamonds at purchase rates + karigar labour + hallmark.
+                cost_price=Decimal(str(order_cost_breakdown(instance, include_courier=False)["total"])),
                 selling_price=Decimal(str(_finite(body.get("valuation") or instance.total_amount or 0))),
                 hallmark_number=body.get("hallmarkNumber") or "",
                 location=body.get("location") or "Showroom Safe Box A",
@@ -444,6 +650,7 @@ class ERPOrdersView(ERPAPIView):
             instance.status = "COMPLETED_INVOICED"
             workflow["invoiceId"] = str(invoice.pk)
             workflow["invoiceNumber"] = invoice.invoice_number
+            workflow["invoicedAt"] = now_ts
             instance.workflow = workflow
             instance.save()
             inv_data = TaxInvoiceSerializer(invoice).data
