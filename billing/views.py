@@ -7,14 +7,24 @@ from billing.services import apply_invoice_action, convert_quotation, estimate_i
 from core.base import ERPAPIView, ERPListCreateAPIView, ERPRetrieveUpdateDestroyAPIView
 
 
-class BillingView(ERPListCreateAPIView):
+class _LockContext:
+    """Read the bill lock date once per request, not once per bill."""
+
+    def get_serializer_context(self):
+        from billing.lifecycle import lock_date
+
+        return {**super().get_serializer_context(), "lock_date": lock_date()}
+
+
+class BillingView(_LockContext, ERPListCreateAPIView):
     erp_module = "billing"
     erp_permission_key = "BILLING"
     serializer_class = TaxInvoiceSerializer
 
     def get_queryset(self):
         from django.db.models import Q
-        qs = TaxInvoice.objects.active()
+        # Cancelled bills stay in the list (their numbers are part of the GST series).
+        qs = TaxInvoice.objects.filter(Q(is_active=True) | Q(status="CANCELLED"))
         branch = (self.request.query_params.get("branch") or "").strip()
         if branch and branch.upper() != "ALL":
             qs = qs.filter(Q(metadata__branchId=branch) | Q(metadata__branchName__icontains=branch))
@@ -31,7 +41,7 @@ class BillingView(ERPListCreateAPIView):
         return self.respond(self.get_serializer(invoice).data, "Invoice created successfully.", 201)
 
 
-class InvoiceDetailView(ERPRetrieveUpdateDestroyAPIView):
+class InvoiceDetailView(_LockContext, ERPRetrieveUpdateDestroyAPIView):
     erp_module = "billing"
     erp_permission_key = "BILLING"
     serializer_class = TaxInvoiceSerializer
@@ -53,9 +63,20 @@ class InvoiceDetailView(ERPRetrieveUpdateDestroyAPIView):
         return self.respond(self.get_serializer(updated).data, "Invoice updated successfully.")
 
     def destroy(self, request, *args, **kwargs):
+        from django.db import transaction
+
+        from billing import posting
+
+        from billing.lifecycle import check_delete_allowed
+
         invoice = self.get_object()
-        invoice.is_active = False
-        invoice.save(update_fields=["is_active", "updated_at"])
+        check_delete_allowed(invoice)
+        with transaction.atomic():
+            invoice.is_active = False
+            invoice.save(update_fields=["is_active", "updated_at"])
+            # Its pieces go back to stock and its receipts leave the cashbook.
+            posting.sync_sold_stock(invoice)
+            posting.remove_receipts(invoice)
         return self.respond(message="Invoice deleted.")
 
 
@@ -69,6 +90,52 @@ class InvoiceActionView(ERPAPIView):
         if error:
             return self.error(error)
         return self.respond(invoice, "Invoice updated successfully.") if invoice else self.error("Invoice not found.", 404)
+
+
+class InvoiceCancelView(ERPAPIView):
+    """POST /v1/billing/<id>/cancel {reason, refundMode}: cancel a bill, keep its number."""
+    erp_module = "billing"
+    erp_permission_key = "BILLING"
+    action = "cancel"
+
+    def post(self, request, pk):
+        from billing.lifecycle import cancel_invoice
+
+        invoice = find_invoice(pk)
+        if not invoice:
+            return self.error("Invoice not found.", 404)
+        invoice = cancel_invoice(invoice, request.data)
+        refund = float((invoice.metadata or {}).get("cancelRefund") or 0)
+        message = f"Bill {invoice.invoice_number} cancelled."
+        if refund:
+            message += f" Refund ₹{refund:,.0f} ({invoice.metadata.get('cancelRefundMode')}) recorded."
+        return self.respond(TaxInvoiceSerializer(invoice).data, message)
+
+
+class CustomerDuesView(ERPAPIView):
+    """GET /v1/billing/dues: money due per customer.
+    POST /v1/billing/dues/remind {key, channel} or {keys: [...]}: payment reminder(s).
+    POST /v1/billing/dues/follow-up {key, promiseDate, note}: promised date / note."""
+    erp_module = "billing"
+    erp_permission_key = "BILLING"
+    action = None
+
+    def get(self, request):
+        from billing.dues import customer_dues
+
+        return self.respond(customer_dues(request.query_params))
+
+    def post(self, request):
+        from billing.dues import save_follow_up, send_reminder, send_reminders
+
+        if self.action == "follow-up":
+            return self.respond(save_follow_up(request.data), "Follow-up saved.")
+        if request.data.get("keys"):
+            result = send_reminders(request.data)
+            return self.respond(result, f"{result['sent']} sent, {result['prepared']} ready to send, "
+                                        f"{result['failed']} could not be sent.")
+        result = send_reminder(request.data)
+        return self.respond(result, "Reminder sent." if result["sentByApi"] else "Reminder ready: send it from WhatsApp.")
 
 
 class EstimateView(ERPAPIView):

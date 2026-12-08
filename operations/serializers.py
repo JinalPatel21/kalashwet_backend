@@ -144,6 +144,11 @@ class PurchaseReceiptSerializer(_OpsIdMixin):
         data.setdefault("total", _float(data.get("totalAmount"), 0.0))
         data.setdefault("supplierInvoiceNumber", extra.get("supplierInvoiceNumber") or data.get("receiptNumber") or "")
         data.setdefault("received", data.get("items") if isinstance(data.get("items"), list) else [])
+        # Net of debit notes (goods sent back) and money the supplier paid back.
+        from operations.purchase_returns import debit_note_total, purchase_due
+
+        data["debitNoteTotal"] = float(debit_note_total(instance))
+        data["dueAmount"] = float(purchase_due(instance))
         return data
 
 

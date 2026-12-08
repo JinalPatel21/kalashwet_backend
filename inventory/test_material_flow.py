@@ -205,3 +205,87 @@ class MiddlemanProfitTests(TestCase):
         BullionStock.objects.filter(batch_number="G13K").update(rate_per_gram=D("12000"))
         row = next(r for r in build_profit_loss()["orderBreakdown"] if r["orderNumber"] == "KS-ORD-MM")
         self.assertEqual(row["costDetail"]["gold"], 22800)
+
+
+class ConvertedPurityReturnTests(TestCase):
+    """24K bullion issued with Fine 24K Convert for an 18K order must book scrap &
+    unused returns at 18K (75%) by default (or explicit purity override) instead of 24K."""
+
+    def setUp(self):
+        self.client = erp_client()
+        self.batch = BullionStock.objects.create(
+            batch_number="GB-999",
+            metal_type="24K Fine Gold Bar (999.0)",
+            purity_percentage=D("99.90"),
+            weight_grams=D("3.000"),
+            fine_weight_grams=D("2.997"),
+            rate_per_gram=D("13300.00"),
+        )
+        self.order = ManufacturingOrder.objects.create(
+            order_number="KS-ORD-18K-RET",
+            purity="18K",
+            total_amount=30000,
+        )
+
+    def _act(self, action, body=None):
+        return self.client.post(f"/v1/manufacturing-orders/{self.order.pk}/{action}", body or {}, format="json")
+
+    def test_convert_to_batch_returns_scrap_and_unused_at_order_purity(self):
+        from inventory.services import material_sources
+
+        # Issue 1.800g of 18K (75%) from 99.9% bullion -> 1.351g deducted (1.350g fine)
+        iss = self._act("issue-factory", {
+            "issuedGoldWeight": 1.8,
+            "purity": "18K",
+            "bullionBatchId": str(self.batch.pk),
+            "purityConversionMode": "CONVERT_TO_BATCH",
+            "karigarName": "Dixit",
+        })
+        self.assertEqual(iss.status_code, 200, iss.data)
+        self.batch.refresh_from_db()
+        self.assertEqual(self.batch.weight_grams, D("1.649"))
+
+        # Receive 1.500g finished 18K + 0.200g 18K scrap + 0.100g 18K unused (0g loss)
+        rec = self._act("receive-factory", {
+            "returnedGoldWeight": 1.5,
+            "returnedScrapWeight": 0.2,
+            "unusedGoldWeight": 0.1,
+        })
+        self.assertEqual(rec.status_code, 200, rec.data)
+
+        scrap = BullionStock.objects.get(status=SCRAP_STATUS)
+        unused = BullionStock.objects.get(entry_type="KARIGAR_RETURN")
+        self.assertEqual(scrap.purity_percentage, D("75.00"))
+        self.assertEqual(scrap.fine_weight_grams, D("0.150"))
+        self.assertEqual(unused.purity_percentage, D("75.00"))
+        self.assertEqual(unused.fine_weight_grams, D("0.075"))
+        # Proportional cost per gram: 13300 * 75 / 99.9 = 9984.98
+        self.assertEqual(scrap.rate_per_gram, D("9984.98"))
+        self.assertEqual(unused.rate_per_gram, D("9984.98"))
+
+        # Costing uses fine gold net fraction: issued 1.351 * 99.9% = 1.349649g fine,
+        # returned (0.2 + 0.1) * 75% = 0.225g fine -> ~83.33% retained
+        sources = material_sources("KS-ORD-18K-RET")
+        self.assertAlmostEqual(sources["goldCost"], 14975.87, delta=10.0)
+
+    def test_explicit_unused_gold_purity_override_is_respected(self):
+        self._act("issue-factory", {
+            "issuedGoldWeight": 1.8,
+            "purity": "18K",
+            "bullionBatchId": str(self.batch.pk),
+            "purityConversionMode": "CONVERT_TO_BATCH",
+            "karigarName": "Dixit",
+        })
+        rec = self._act("receive-factory", {
+            "returnedGoldWeight": 1.4,
+            "returnedScrapWeight": 0.1,
+            "scrapPurity": "18K",
+            "unusedGoldWeight": 0.3,
+            "unusedGoldPurity": "24K",
+        })
+        self.assertEqual(rec.status_code, 200, rec.data)
+        scrap = BullionStock.objects.get(status=SCRAP_STATUS)
+        unused = BullionStock.objects.get(entry_type="KARIGAR_RETURN")
+        self.assertEqual(scrap.purity_percentage, D("75.00"))
+        self.assertEqual(unused.purity_percentage, D("99.90"))
+        self.assertEqual(unused.rate_per_gram, D("13300.00"))

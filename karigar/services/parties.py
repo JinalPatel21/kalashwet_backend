@@ -39,8 +39,11 @@ def balance_for_party(party):
         return sum(float(row[field] or 0) * (1 if row["transaction_type"] == "CREDIT" else -1) for row in entries)
 
     # Value of everything bought from a dealer (purchase bills incl. GST).
+    # Value of everything bought from a dealer, less goods sent back (debit notes).
     bought_value = sum(float(row["amount"] or 0) for row in entries
                        if row["category"] == "PURCHASE_BILL" and row["transaction_type"] == "CREDIT") if is_dealer else 0.0
+    if is_dealer:
+        bought_value -= sum(float(row["amount"] or 0) for row in entries if row["category"] == "PURCHASE_RETURN")
     return {
         "boughtValue": round(bought_value, 2),
         "gold": round(net("gold_weight_grams", debit_positive=not (is_customer or is_dealer)), 3),
@@ -65,6 +68,10 @@ def _customer_orders_and_invoices(party):
     return orders_qs, invoices_qs
 
 
+# Money given back to a customer on a bill (refunds, payment corrections).
+MONEY_BACK_CATEGORIES = {"INVOICE_PAYMENT_REVERSAL", "INVOICE_REFUND", "SALES_RETURN_REFUND", "BILL_CANCEL_REFUND"}
+
+
 def _customer_summary(party, ledgers=None, orders_qs=None, invoices_qs=None):
     if orders_qs is None or invoices_qs is None:
         orders_qs, invoices_qs = _customer_orders_and_invoices(party)
@@ -84,18 +91,21 @@ def _customer_summary(party, ledgers=None, orders_qs=None, invoices_qs=None):
     delivered_statuses = {"DELIVERED", "COMPLETED_INVOICED", "SHIPPED"}
     delivered_count = sum(1 for o in orders_qs if str(o.status or "").upper() in delivered_statuses)
 
+    # Bills count net of sales returns; money paid back is no longer "paid".
     total_order_value = round(
-        sum(float(inv.total_amount or 0) for inv in invoices_qs)
+        sum(float(inv.total_amount or 0)
+            - float((getattr(inv, "metadata", None) or {}).get("creditNoteTotal") or 0) for inv in invoices_qs)
         + sum(float(o.total_amount or 0) for o in uninvoiced_orders),
         2,
     )
     paid_from_docs = round(
-        sum(float(inv.paid_amount or 0) for inv in invoices_qs)
+        sum(float(inv.paid_amount or 0) - float(getattr(inv, "refunded_amount", 0) or 0) for inv in invoices_qs)
         + sum(float(o.paid_amount or 0) for o in uninvoiced_orders),
         2,
     )
     credit_ledger_cash = round(
-        sum(float(e.amount or 0) for e in ledgers if str(e.transaction_type or "").upper() == "CREDIT"),
+        sum(float(e.amount or 0) for e in ledgers if str(e.transaction_type or "").upper() == "CREDIT")
+        - sum(float(e.amount or 0) for e in ledgers if (getattr(e, "category", "") or "") in MONEY_BACK_CATEGORIES),
         2,
     )
     total_advance_paid = round(max(paid_from_docs, credit_ledger_cash), 2)
@@ -148,16 +158,11 @@ def party_statement(party_id):
 
     # Include unposted customer Sales Invoices as Debit rows so T-Ledger Debit vs Credit balances accurately
     if str(party.party_type or "").upper() == "CUSTOMER":
-        existing_debit_refs = {
-            str(row.get("voucherNo") or "").strip().upper()
-            for row in tx_rows
-            if row.get("transactionType") == "DEBIT"
-        }
-        existing_debit_descs = " ".join(
-            str(row.get("description") or "").upper()
-            for row in tx_rows
-            if row.get("transactionType") == "DEBIT"
-        )
+        # A refund row names its bill too; it must not hide the bill's sale row.
+        sale_debits = [row for row in tx_rows
+                       if row.get("transactionType") == "DEBIT" and row.get("category") not in MONEY_BACK_CATEGORIES]
+        existing_debit_refs = {str(row.get("voucherNo") or "").strip().upper() for row in sale_debits}
+        existing_debit_descs = " ".join(str(row.get("description") or "").upper() for row in sale_debits)
         for inv in invoices_qs:
             inv_no = str(inv.invoice_number or "").strip()
             if inv_no and inv_no.upper() not in existing_debit_refs and inv_no.upper() not in existing_debit_descs:
@@ -179,6 +184,25 @@ def party_statement(party_id):
                     "description": f"Sales Invoice {inv_no}",
                     "isInvoiceDebit": True,
                 })
+            # Each sales return is a credit note in the customer's favour.
+            for ret in inv.returns or []:
+                if isinstance(ret, dict) and float(ret.get("creditAmount") or 0) > 0:
+                    tx_rows.append({
+                        "id": f"cn-{ret.get('creditNoteNumber')}",
+                        "voucherNo": ret.get("creditNoteNumber") or "",
+                        "invoiceNumber": inv_no,
+                        "date": ret.get("date") or "",
+                        "partyId": str(party.pk),
+                        "partyName": party.name,
+                        "partyType": "CUSTOMER",
+                        "category": "SALES_RETURN_CREDIT_NOTE",
+                        "transactionType": "CREDIT",
+                        "amount": float(ret.get("creditAmount") or 0),
+                        "goldWeightGrams": 0,
+                        "diamondCarats": 0,
+                        "paymentMode": "Credit Note",
+                        "description": f"Sales return {ret.get('creditNoteNumber')} on bill {inv_no}: {ret.get('description') or ''}",
+                    })
 
     balances = balance_for_party(party)
     summary = {**balances}

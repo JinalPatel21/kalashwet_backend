@@ -279,7 +279,7 @@ class ERPOrdersView(ERPAPIView):
 
         if action == "issue-factory":
             from inventory.models import BullionStock
-            from inventory.services import issue_bullion, purity_for_karat
+            from inventory.services import issue_bullion, resolve_purity_percentage
 
             instance.status = "IN_FACTORY_PRODUCTION"
             raw_gold_wt = max(0.0, _finite(body.get("issuedGoldWeight") or 0))
@@ -301,13 +301,7 @@ class ERPOrdersView(ERPAPIView):
                     else BullionStock.objects.active().filter(batch_number=bullion_batch_id).first()
                 )
 
-            target_pct_str = purity_for_karat(target_purity_label)
-            if target_pct_str:
-                target_pct = Decimal(target_pct_str)
-            else:
-                import re
-                m_pct = re.search(r"(\d+(?:\.\d+)?)\s*%", str(target_purity_label))
-                target_pct = Decimal(m_pct.group(1)) if m_pct else Decimal("100")
+            target_pct = resolve_purity_percentage(target_purity_label, default="100")
 
             if gold_wt > 0:
                 fine_gold_wt = (gold_wt * target_pct / Decimal("100")).quantize(Decimal("0.001"))
@@ -483,13 +477,31 @@ class ERPOrdersView(ERPAPIView):
             loss_wt = max(0.0, round(issued_wt - ret_wt - scrap_wt - unused_wt, 3))
             karigar_name = prev_factory.get("karigarName") or "Workshop Karigar"
             karigar_id = str(prev_factory.get("karigarId") or "")
-            from inventory.services import receive_bullion, return_diamonds
+            from inventory.services import receive_bullion, resolve_purity_percentage, return_diamonds
+            conversion_mode = str(prev_factory.get("purityConversionMode") or "DIRECT").upper()
+            order_purity_label = prev_factory.get("purity") or instance.purity or ""
+            default_return_pct = (
+                resolve_purity_percentage(order_purity_label)
+                if conversion_mode == "CONVERT_TO_BATCH" and order_purity_label
+                else None
+            )
+            scrap_purity_pct = resolve_purity_percentage(
+                body.get("scrapPurityPercentage") if body.get("scrapPurityPercentage") not in (None, "") else body.get("scrapPurity")
+            ) or default_return_pct
+            unused_purity_pct = resolve_purity_percentage(
+                body.get("unusedGoldPurityPercentage") if body.get("unusedGoldPurityPercentage") not in (None, "") else body.get("unusedGoldPurity")
+            ) or default_return_pct
             source = f"{karigar_name} ({instance.order_number})"
-            scrap_batch = receive_bullion(scrap_wt, scrap=True, source=source, reference_number=instance.order_number,
-                                          note=f"Scrap from {karigar_name}")
-            unused_batch = receive_bullion(unused_wt, scrap=False, source=source,
-                                           reference_number=instance.order_number,
-                                           note=f"Unused gold returned by {karigar_name}")
+            scrap_batch = receive_bullion(
+                scrap_wt, scrap=True, source=source, reference_number=instance.order_number,
+                purity_percentage=scrap_purity_pct,
+                note=f"Scrap from {karigar_name}" + (f" ({scrap_purity_pct}%)" if scrap_purity_pct else ""),
+            )
+            unused_batch = receive_bullion(
+                unused_wt, scrap=False, source=source, reference_number=instance.order_number,
+                purity_percentage=unused_purity_pct,
+                note=f"Unused gold returned by {karigar_name}" + (f" ({unused_purity_pct}%)" if unused_purity_pct else ""),
+            )
             unused_dia_cts = Decimal("0")
             unused_dia_pcs = 0
             for item in unused_dia:
@@ -503,7 +515,9 @@ class ERPOrdersView(ERPAPIView):
             workflow["factoryData"] = {
                 **prev_factory, **body, "lossGrams": loss_wt, "receivedAt": now_ts,
                 "scrapBatch": scrap_batch.batch_number if scrap_batch else "",
+                "scrapPurityPercentage": float(scrap_batch.purity_percentage) if scrap_batch else (float(scrap_purity_pct) if scrap_purity_pct else None),
                 "unusedGoldBatch": unused_batch.batch_number if unused_batch else "",
+                "unusedGoldPurityPercentage": float(unused_batch.purity_percentage) if unused_batch else (float(unused_purity_pct) if unused_purity_pct else None),
                 "unusedDiamondCarats": float(unused_dia_cts),
             }
             labour = _finite(body.get("goldMakingCharges") or 0) + _finite(body.get("diamondSettingCharges") or 0) + _finite(body.get("hallmarkFee") or 0)
@@ -517,13 +531,19 @@ class ERPOrdersView(ERPAPIView):
                     category="GOLD_RETURN",
                     transaction_type="CREDIT",
                     gold_weight_grams=Decimal(str(round(ret_wt + scrap_wt + unused_wt, 3))),
+                    gold_purity=order_purity_label or "18K",
                     finished_weight_grams=Decimal(str(round(ret_wt, 3))),
                     scrap_weight_grams=Decimal(str(round(scrap_wt, 3))),
                     gold_loss_grams=Decimal(str(loss_wt)),
                     diamond_carats=Decimal(str(round(ret_dia_cts, 3))) + unused_dia_cts,
                     diamond_pieces=ret_dia_pcs + unused_dia_pcs,
-                    extra={"unusedGoldGrams": unused_wt, "unusedDiamondCarats": float(unused_dia_cts),
-                           "diamondsSetCarats": round(ret_dia_cts, 3)},
+                    extra={
+                        "unusedGoldGrams": unused_wt,
+                        "unusedDiamondCarats": float(unused_dia_cts),
+                        "diamondsSetCarats": round(ret_dia_cts, 3),
+                        "scrapPurityPercentage": float(scrap_batch.purity_percentage) if scrap_batch else None,
+                        "unusedGoldPurityPercentage": float(unused_batch.purity_percentage) if unused_batch else None,
+                    },
                     amount=Decimal(str(round(labour, 2))),
                     making_amount=Decimal(str(round(_finite(body.get("goldMakingCharges") or 0), 2))),
                     setting_amount=Decimal(str(round(_finite(body.get("diamondSettingCharges") or 0), 2))),

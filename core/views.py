@@ -247,8 +247,36 @@ class SystemBackupScheduleView(ERPAPIView):
     erp_module = "SYSTEM_AUDIT"
     erp_permission_key = "SYSTEM_AUDIT"
 
+    def get(self, request):
+        from core.backup_scheduler import backup_status
+
+        return self.respond(backup_status())
+
     def post(self, request):
-        return self.respond(configure_backup_schedule(request.data), "Backup schedule updated.")
+        try:
+            status = configure_backup_schedule(request.data)
+        except ValueError as exc:
+            return self.error(str(exc), status=400)
+        if request.data.get("runNow") and status.get("lastError", "").startswith("Backup failed"):
+            return self.error(status["lastError"], status=500)
+        return self.respond(status, "Backup saved." if request.data.get("runNow") else "Backup schedule updated.")
+
+
+class SystemBackupFileView(ERPAPIView):
+    """Download one of the automatic backup files from this server."""
+    erp_module = "SYSTEM_AUDIT"
+    erp_permission_key = "SYSTEM_AUDIT"
+
+    def get(self, request, name):
+        from django.http import FileResponse
+
+        from core.backup_scheduler import backup_file_path
+
+        target = backup_file_path(name)
+        if target is None:
+            return self.error("Backup file not found", status=404)
+        return FileResponse(open(target, "rb"), as_attachment=True, filename=target.name,
+                            content_type="application/json")
 
 
 class AccessSyncRolesView(ERPAPIView):

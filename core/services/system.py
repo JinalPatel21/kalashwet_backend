@@ -430,15 +430,34 @@ def close_financial_year(payload):
 def configure_backup_schedule(payload):
     from core.services.settings import get_settings_record
 
+    from core.backup_scheduler import backup_status, run_backup
+
     data = dict(payload or {})
     frequency = str(data.get("frequency") or "DAILY").upper()
+    if frequency not in ("DAILY", "WEEKLY"):
+        raise ValueError("Frequency must be DAILY or WEEKLY.")
     enabled = bool(data.get("enabled", True))
-    hour = int(data.get("hour", 23))
-    minute = int(data.get("minute", 0))
+    try:
+        hour = int(data.get("hour", 23))
+        minute = int(data.get("minute", 0))
+        weekday = int(data.get("weekday", 6))
+        keep_last = int(data.get("keepLast", 30))
+    except (TypeError, ValueError):
+        raise ValueError("Time, day and 'keep last' must be numbers.")
+    if not (0 <= hour <= 23 and 0 <= minute <= 59 and 0 <= weekday <= 6):
+        raise ValueError("Please choose a valid time and day.")
+    if not 1 <= keep_last <= 365:
+        raise ValueError("Keep between 1 and 365 backups.")
+    copy_to = str(data.get("copyToFolder") or "").strip()
+    if copy_to and not Path(copy_to).is_absolute():
+        raise ValueError("The copy folder must be a full path, like D:\\ERP-Backups.")
 
+    # Servers that run Celery beat (cloud) also get the cron entry; the desktop
+    # app uses the built-in timer (core.backup_scheduler). Both share lastRunAt,
+    # so a backup is never taken twice for the same slot.
     try:
         from django_celery_beat.models import CrontabSchedule, PeriodicTask
-        cron_day = "*" if frequency == "DAILY" else "0"
+        cron_day = "*" if frequency == "DAILY" else str((weekday + 1) % 7)  # cron: 0 = Sunday
         schedule, _ = CrontabSchedule.objects.get_or_create(
             minute=str(minute), hour=str(hour), day_of_week=cron_day, day_of_month="*", month_of_year="*"
         )
@@ -449,13 +468,17 @@ def configure_backup_schedule(payload):
     except Exception:
         pass
 
-    saved_file = ""
-    if data.get("runNow"):
-        saved_file = write_backup_file(export_backup_payload(kind="scheduled")).name
-
+    # Keep the run history (lastRunAt, lastFile...) and change only the plan.
     record = get_settings_record()
     cfg = dict(record.data or {})
-    cfg["backupSchedule"] = {"enabled": enabled, "frequency": frequency, "hour": hour, "minute": minute, "lastFile": saved_file, "updatedAt": now_iso()}
+    cfg["backupSchedule"] = {
+        **dict(cfg.get("backupSchedule") or {}),
+        "enabled": enabled, "frequency": frequency, "hour": hour, "minute": minute,
+        "weekday": weekday, "keepLast": keep_last, "copyToFolder": copy_to, "updatedAt": now_iso(),
+    }
     record.data = cfg
     record.save(update_fields=["data", "updated_at"])
-    return cfg["backupSchedule"]
+
+    if data.get("runNow"):
+        run_backup(reason="manual")
+    return backup_status()

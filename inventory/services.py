@@ -507,14 +507,19 @@ def receive_bullion(grams, *, scrap, source, reference_number="", note="", purit
         return None
     issued_purity, issued_cost = issued_gold_profile(reference_number)
     if purity_percentage not in (None, ""):
-        purity = _dec(purity_percentage)
+        purity = _dec(purity_percentage).quantize(_D("0.01"))
     else:
-        purity = issued_purity or (_dec(fallback_purity) if fallback_purity else None) or _D("99.90")
-    rate = _dec(rate_per_gram) if rate_per_gram not in (None, "") else issued_cost
+        purity = issued_purity or (_dec(fallback_purity).quantize(_D("0.01")) if fallback_purity else None) or _D("99.90")
+    if rate_per_gram not in (None, ""):
+        rate = _dec(rate_per_gram)
+    elif issued_purity and issued_purity > 0 and issued_cost > 0 and purity != issued_purity:
+        rate = (issued_cost * purity / issued_purity).quantize(_D("0.01"))
+    else:
+        rate = issued_cost
     movement_type = "SCRAP_RETURN" if scrap else "KARIGAR_RETURN"
     batch = BullionStock.objects.create(
         batch_number=make_code("SCRAP" if scrap else "RET"),
-        metal_type="Scrap gold - pending refining" if scrap else f"Returned gold ({purity}%)",
+        metal_type=f"Scrap gold ({purity}%) - pending refining" if scrap else f"Returned gold ({purity}%)",
         purity_percentage=purity,
         weight_grams=grams,
         fine_weight_grams=(grams * purity / 100).quantize(GRAM),
@@ -591,6 +596,34 @@ KARAT_PURITY = {"24K": "99.90", "22K": "91.60", "18K": "75.00", "14K": "58.50", 
 
 def purity_for_karat(label):
     return KARAT_PURITY.get(str(label or "").upper().replace(" ", ""))
+
+
+def resolve_purity_percentage(label, default=None):
+    """Resolve a karat label ('18K', '18 Karat Gold') or percentage ('75%') to a Decimal."""
+    import re
+    from decimal import Decimal
+
+    raw = str(label or "").strip()
+    if not raw:
+        return Decimal(str(default)).quantize(_D("0.01")) if default is not None else None
+    exact = purity_for_karat(raw)
+    if exact:
+        return Decimal(exact)
+    upper = raw.upper().replace(" ", "")
+    m_karat = re.search(r"(\d+(?:\.\d+)?)\s*(?:K|KT|KARAT)", upper)
+    if m_karat:
+        num = m_karat.group(1)
+        if "." in num:
+            num = num.rstrip("0").rstrip(".")
+        mapped = KARAT_PURITY.get(f"{num}K")
+        if mapped:
+            return Decimal(mapped)
+    m_num = re.search(r"(\d+(?:\.\d+)?)", raw)
+    if m_num:
+        val = Decimal(m_num.group(1))
+        if Decimal("0") < val <= Decimal("100"):
+            return val.quantize(_D("0.01"))
+    return Decimal(str(default)).quantize(_D("0.01")) if default is not None else None
 
 
 def _locked_lot(lot_ref):
@@ -694,16 +727,34 @@ def material_sources(reference_number, diamonds_set_carats=None):
 
     if not reference_number:
         return {"gold": [], "diamonds": [], "goldCost": 0.0, "diamondCost": 0.0, "materialCost": 0.0}
+    issued_lots = _issued_bullion(reference_number)
     gold = [{
         "batchId": str(lot.pk), "batchNumber": lot.batch_number, "grams": float(grams),
         "purityPercentage": float(lot.purity_percentage), "ratePerGram": float(lot.rate_per_gram or 0),
         "supplier": lot.supplier_name,
-    } for lot, grams in _issued_bullion(reference_number)]
-    gold_returned = sum((m.weight_delta for m in StockMovement.objects.filter(
-        category="bullion", reference_number=reference_number, movement_type__in=GOLD_IN_TYPES)), _D("0"))
+    } for lot, grams in issued_lots]
+    ret_movements = list(StockMovement.objects.filter(
+        category="bullion", reference_number=reference_number, movement_type__in=GOLD_IN_TYPES
+    ))
+    gold_returned = sum((m.weight_delta for m in ret_movements), _D("0"))
     gold_cost = sum(_D(str(g["grams"])) * _D(str(g["ratePerGram"])) for g in gold)
     issued_grams = sum(_D(str(g["grams"])) for g in gold)
-    if issued_grams > 0 and gold_returned > 0:
+    issued_fine = sum((lot.purity_percentage * g / _D("100") for lot, g in issued_lots), _D("0"))
+    if issued_fine > 0 and ret_movements:
+        ret_batches = {
+            str(b.pk): b
+            for b in BullionStock.objects.filter(
+                pk__in=[int(m.item_id) for m in ret_movements if str(m.item_id).isdigit()]
+            )
+        }
+        default_pct = (issued_fine * _D("100") / issued_grams) if issued_grams > 0 else _D("99.90")
+        returned_fine = sum(
+            ((ret_batches[m.item_id].purity_percentage if m.item_id in ret_batches else default_pct)
+             * m.weight_delta / _D("100"))
+            for m in ret_movements
+        )
+        gold_cost = gold_cost * max(_D("0"), issued_fine - returned_fine) / issued_fine
+    elif issued_grams > 0 and gold_returned > 0:
         gold_cost = gold_cost * max(_D("0"), issued_grams - gold_returned) / issued_grams
 
     per_lot = {}

@@ -86,6 +86,36 @@ class PurchaseReceipt(ActiveModel):
         return self.receipt_number
 
 
+class PurchaseReturn(ActiveModel):
+    """Goods sent back to a supplier, with its debit note (GST reversed)."""
+    return_number = models.CharField(max_length=80, unique=True, db_index=True)
+    debit_note_number = models.CharField(max_length=80, unique=True, db_index=True)
+    purchase = models.ForeignKey(
+        PurchaseReceipt, null=True, blank=True, on_delete=models.SET_NULL, related_name="purchase_returns"
+    )
+    receipt_number = models.CharField(max_length=80, blank=True, default="", db_index=True)
+    supplier = models.ForeignKey(
+        Supplier, null=True, blank=True, on_delete=models.SET_NULL, related_name="purchase_returns"
+    )
+    supplier_name = models.CharField(max_length=180, blank=True, default="")
+    return_date = models.CharField(max_length=20, blank=True, default="", db_index=True)
+    taxable_amount = MoneyField()
+    gst_amount = MoneyField()
+    total_amount = MoneyField()
+    adjusted_against_due = MoneyField()
+    refund_amount = MoneyField()
+    refund_mode = models.CharField(max_length=60, blank=True, default="")
+    reason = models.CharField(max_length=255, blank=True, default="")
+    items = models.JSONField(default=list, blank=True)
+    extra = models.JSONField(default=dict, blank=True)
+
+    class Meta:
+        ordering = ["-return_date", "-id"]
+
+    def __str__(self):
+        return self.debit_note_number
+
+
 class SupplierPayment(ActiveModel):
     voucher_no = models.CharField(max_length=80, unique=True, db_index=True)
     supplier = models.ForeignKey(Supplier, on_delete=models.CASCADE, related_name="payments")

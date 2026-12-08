@@ -51,8 +51,10 @@ def _in_range(date_str, start_date, end_date):
 
 
 def _effective_revenue(invoices, orders, start_date, end_date):
+    from billing.lifecycle import credit_note_taxable
+
     inv_total = sum(
-        float(inv.taxable_amount or inv.total_amount or 0)
+        float(inv.taxable_amount or inv.total_amount or 0) - float(credit_note_taxable(inv))
         for inv in invoices
         if _in_range(inv.invoice_date, start_date, end_date)
     )
@@ -170,8 +172,14 @@ def build_profit_loss(query=None):
             continue
         meta = inv.metadata or {}
         items = [it for it in (inv.items or []) if isinstance(it, dict)]
-        sale_price = round(float(inv.taxable_amount or inv.subtotal or inv.total_amount or 0), 2)
-        grand_total = round(float(inv.total_amount or 0), 2)
+        from billing.lifecycle import credit_note_taxable, credit_note_total
+
+        # Returned items are no longer sold: take them off price and cost alike.
+        full_price = float(inv.taxable_amount or inv.subtotal or inv.total_amount or 0)
+        returned = float(credit_note_taxable(inv))
+        kept_share = max(0.0, (full_price - returned) / full_price) if full_price > 0 else 1.0
+        sale_price = round(full_price - returned, 2)
+        grand_total = round(float(inv.total_amount or 0) - float(credit_note_total(inv)), 2)
         linked_order = orders_by_id.get(inv.order_id)
 
         if linked_order is not None:
@@ -185,6 +193,10 @@ def build_profit_loss(query=None):
             direct_cost = round(explicit_cost, 2)
             split = _cost_split(direct_cost, gold_hint, dia_hint, wages_hint, 0.0, 0.0)
 
+        if kept_share < 1.0:
+            direct_cost = round(direct_cost * kept_share, 2)
+            split = {key: round(value * kept_share, 2) if isinstance(value, (int, float)) else value
+                     for key, value in split.items()}
         for key in inv_cogs_totals:
             inv_cogs_totals[key] = round(inv_cogs_totals[key] + split[key], 2)
 
@@ -431,11 +443,13 @@ def build_dashboard_summary(on_date=None):
         3,
     )
 
+    from billing.lifecycle import amount_due
+
     # Customer receivables across orders + standalone unpaid/partial invoices
     linked_order_ids = {inv.order_id for inv in invoices if inv.order_id}
     order_receivables = sum(max(0.0, float(o.balance_due or 0)) for o in orders)
     standalone_inv_receivables = sum(
-        max(0.0, float(inv.total_amount or 0) - float(inv.paid_amount or 0))
+        float(amount_due(inv))
         for inv in invoices
         if inv.order_id not in linked_order_ids
     )

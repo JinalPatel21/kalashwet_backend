@@ -96,9 +96,40 @@ class OperationsView(ERPAPIView):
         return self.patch(request, pk=pk, category=category, invoice_id=invoice_id, kind=kind, source_id=source_id)
 
     def delete(self, request, pk=None, category=None, invoice_id=None, kind=None, source_id=None):
-        if not delete_operations_resource(self.resource, pk):
+        try:
+            deleted = delete_operations_resource(self.resource, pk)
+        except ValueError as exc:
+            return self.error(str(exc), status=400)
+        if not deleted:
             return self.error("Record not found", status=404)
         return self.respond({"id": str(pk)}, "Deleted")
+
+
+class PurchaseReturnView(ERPAPIView):
+    """GET list of debit notes; POST send goods back to a supplier (debit note)."""
+    erp_module = "OPERATIONS"
+    erp_permission_key = "OPERATIONS"
+
+    def get(self, request, pk=None):
+        from operations.models import PurchaseReceipt
+        from operations.purchase_returns import lines_for_screen, list_purchase_returns, purchase_due
+
+        if pk:
+            # One purchase bill's lines, with what can still go back.
+            receipt = PurchaseReceipt.objects.active().filter(pk=int(pk)).first() if str(pk).isdigit() else None
+            if receipt is None:
+                return self.error("Purchase bill not found", status=404)
+            return self.respond({"lines": lines_for_screen(receipt), "dueAmount": float(purchase_due(receipt))})
+        return self.respond(list_purchase_returns())
+
+    def post(self, request, pk=None):
+        from operations.purchase_returns import create_purchase_return, serialize
+
+        ret = create_purchase_return(request.data)
+        message = f"Debit note {ret.debit_note_number} saved."
+        if ret.refund_amount:
+            message += f" Supplier pays back ₹{float(ret.refund_amount):,.0f} ({ret.refund_mode})."
+        return self.respond(serialize(ret), message, status=201)
 
 
 class SupplierRateBookingView(ERPAPIView):

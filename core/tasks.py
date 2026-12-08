@@ -1,7 +1,10 @@
 from celery import shared_task
-from core.services.system import export_backup_payload, write_backup_file
 
 
 @shared_task(name="core.tasks.run_scheduled_erp_backup")
 def run_scheduled_erp_backup():
-    return str(write_backup_file(export_backup_payload(kind="scheduled")))
+    # Same path as the built-in timer: prunes old files, copies to the second
+    # folder and records lastRunAt, so the timer won't take it a second time.
+    from core.backup_scheduler import run_backup
+
+    return run_backup(reason="celery").get("lastFile", "")

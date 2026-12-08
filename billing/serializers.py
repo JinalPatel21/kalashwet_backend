@@ -158,11 +158,19 @@ class TaxInvoiceSerializer(serializers.ModelSerializer):
 
     @staticmethod
     def _check_compliance(validated_data):
+        from billing import posting
+
         meta = dict(validated_data.get("metadata") or {})
         total = float(validated_data.get("total_amount") or 0)
         paid = float(validated_data.get("paid_amount") or 0)
-        pay_mode = str(meta.get("paymentMode") or "").lower()
-        if "cash" in pay_mode and paid >= 200000:
+        if posting.is_split(meta):
+            rows = posting.clean_splits(meta.get("paymentSplits"))
+            if not rows:
+                raise serializers.ValidationError({"paymentSplits": "Add at least one payment row (mode and amount)."})
+            meta["paymentSplits"] = posting.splits_for_storage(rows)
+            validated_data["metadata"] = meta
+        # Only the cash part counts toward the ₹2 lakh limit (a split bill can mix cash and bank).
+        if posting.cash_in_payment(meta, paid) >= 200000:
             raise serializers.ValidationError({
                 "paidAmount": "Income Tax Section 269ST prohibits cash receipts of ₹2,00,000 or more on a single invoice."
             })
@@ -191,6 +199,7 @@ class TaxInvoiceSerializer(serializers.ModelSerializer):
         validated_data.setdefault("payment_status", computed_status)
         validated_data.setdefault("status", validated_data["payment_status"])
         invoice = super().create(validated_data)
+        typed_paid = Decimal(str(paid))
 
         crm_id = meta.get("crmCustomerId")
         applied_credits = Decimal("0.00")
@@ -292,25 +301,83 @@ class TaxInvoiceSerializer(serializers.ModelSerializer):
             except Exception:
                 pass
 
+        self._post_stock_and_money(invoice, typed_paid)
         return invoice
 
+    @staticmethod
+    def _post_stock_and_money(invoice, typed_paid):
+        """Bill saved: its showroom pieces leave stock and the money received
+        now reaches the cashbook (credits and an order's advance excluded)."""
+        from billing import posting
+
+        posting.sync_sold_stock(invoice)
+        carried = posting.order_advance_carried(invoice)
+        cash_now = max(Decimal("0"), min(typed_paid, Decimal(str(invoice.paid_amount or 0))) - carried)
+        meta = dict(invoice.metadata or {})
+        meta["orderAdvanceCarried"] = float(min(carried, typed_paid))
+        meta["receivedAtBilling"] = float(cash_now)
+        invoice.metadata = meta
+        invoice.save(update_fields=["metadata", "updated_at"])
+        if posting.is_split(meta):
+            rows = posting.clean_splits(meta.get("paymentSplits"))
+            posting.post_split_receipts(invoice, rows, cash_now, entry_date=invoice.invoice_date or None)
+        else:
+            posting.post_receipt(invoice, cash_now, entry_date=invoice.invoice_date or None)
+
     def update(self, instance, validated_data):
+        from billing import lifecycle
+
         # A GST invoice's serial is fixed once issued.
         validated_data.pop("invoice_number", None)
-        meta = {**(instance.metadata or {}), **(validated_data.pop("metadata", {}) or {})}
+        lifecycle.check_update_allowed(instance, validated_data)
+        from billing import posting
+
+        adjusted = _num((instance.metadata or {}).get("returnsAdjustedAgainstDue"))
+        incoming = dict(validated_data.pop("metadata", {}) or {})
+        was_split = posting.is_split(instance.metadata)
+        split_edit = posting.is_split(incoming) and "paymentSplits" in incoming
+        split_rows = posting.clean_splits(incoming.get("paymentSplits")) if split_edit else None
+        single_mode = "Cash"
+        if split_edit:
+            incoming["paymentSplits"] = posting.splits_for_storage(split_rows)
+        elif was_split and "paymentMode" in incoming:
+            # A one-mode payment (Advance ±) on a split bill: the bill stays split;
+            # the payment joins its rows below.
+            sent = str(incoming.pop("paymentMode") or "").strip()
+            single_mode = sent if sent and sent.lower() != "split" else "Cash"
+        meta = {**(instance.metadata or {}), **incoming}
         total = float(validated_data.get("total_amount", instance.total_amount) or 0)
         paid = float(validated_data.get("paid_amount", instance.paid_amount) or 0)
         if "paid_amount" in validated_data or "total_amount" in validated_data:
             computed = "PAID" if total > 0 and paid >= total else ("PARTIAL" if paid > 0 else "UNPAID")
             validated_data.setdefault("payment_status", computed)
             validated_data.setdefault("status", validated_data["payment_status"])
-            meta["balanceDue"] = round(max(0.0, total - paid), 2)
+            meta["balanceDue"] = round(max(0.0, total - paid - adjusted), 2)
         if "total_amount" in validated_data:
             meta["grandTotal"] = total
         if "paid_amount" in validated_data:
             meta["advancePaid"] = paid
         validated_data["metadata"] = meta
-        return super().update(instance, validated_data)
+
+        old_paid = Decimal(str(instance.paid_amount or 0))
+        with transaction.atomic():
+            invoice = super().update(instance, validated_data)
+            if "items" in validated_data:
+                posting.sync_sold_stock(invoice)
+            change = Decimal(str(invoice.paid_amount or 0)) - old_paid
+            if split_edit:
+                # Book only what changed for each mode (and check the rows add up).
+                posting.sync_split_receipts(invoice, split_rows, change)
+            elif change and was_split:
+                posting.post_receipt(invoice, change, mode=single_mode,
+                                     note="Payment collected later" if change > 0 else "")
+                invoice.metadata = {**(invoice.metadata or {}),
+                                    "paymentSplits": posting.add_to_splits(invoice.metadata or {}, single_mode, change)}
+                invoice.save(update_fields=["metadata", "updated_at"])
+            elif change:
+                posting.post_receipt(invoice, change, mode=posting.payment_mode(invoice),
+                                     note="Payment collected later" if change > 0 else "")
+        return invoice
 
     def to_representation(self, instance):
         data = super().to_representation(instance)
@@ -331,7 +398,12 @@ class TaxInvoiceSerializer(serializers.ModelSerializer):
         merged.setdefault("invoiceDate", instance.invoice_date)
         merged["grandTotal"] = merged.get("grandTotal") if merged.get("grandTotal") not in (None, 0) else data["totalAmount"]
         merged["advancePaid"] = merged.get("advancePaid") if merged.get("advancePaid") is not None else data["paidAmount"]
-        merged["balanceDue"] = round(max(0.0, float(merged["grandTotal"] or 0) - float(merged["advancePaid"] or 0)), 2)
+        # A sales return's credit first clears what the customer still owed.
+        returns_adjusted = _num(meta.get("returnsAdjustedAgainstDue"))
+        merged["balanceDue"] = round(max(0.0, float(merged["grandTotal"] or 0) - float(merged["advancePaid"] or 0) - returns_adjusted), 2)
+        merged["isCancelled"] = instance.status == "CANCELLED"
+        from billing.lifecycle import is_locked
+        merged["isLocked"] = is_locked(instance, self.context.get("lock_date")) if "lock_date" in self.context else is_locked(instance)
         merged.setdefault("hsnCode", "7113")
         gst_rate = float(data.get("gstRate") or 0)
         gst_amt = float(data.get("gstAmount") or 0)

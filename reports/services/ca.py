@@ -1,3 +1,4 @@
+from billing.lifecycle import amount_due, credit_note_taxable, credit_note_total
 from billing.models import TaxInvoice
 from inventory.models import BullionStock, DiamondLot, JewelleryStock
 from operations.models import PurchaseReceipt
@@ -22,16 +23,80 @@ def _branch_invoices(query=None):
     return invoices
 
 
+def _credit_notes(month=None):
+    """Credit notes from sales returns on GST bills (GSTR-1 table 9B / CDNR-CDNUR)."""
+    from operations.models import SalesReturn
+
+    rows = []
+    for ret in SalesReturn.objects.active().order_by("-id"):
+        extra = ret.extra or {}
+        if not extra.get("creditNoteNumber") or not extra.get("isGstBill"):
+            continue
+        if month and (ret.return_date or "")[:7] != month:
+            continue
+        gst = float(extra.get("gstAmount") or 0)
+        rows.append({
+            "creditNoteNumber": extra["creditNoteNumber"],
+            "creditNoteDate": ret.return_date,
+            "invoiceNumber": ret.invoice_number,
+            "invoiceDate": extra.get("invoiceDate") or "",
+            "customerName": ret.customer_name,
+            "customerGstin": extra.get("customerGstin") or "",
+            "taxableValue": round(float(extra.get("taxableValue") or 0), 2),
+            "gstRate": float(extra.get("gstRate") or 0),
+            "cgst": round(gst / 2, 2),
+            "sgst": round(gst / 2, 2),
+            "totalGst": round(gst, 2),
+            "noteValue": round(float(ret.refund_amount or 0), 2),
+        })
+    return rows
+
+
+def _debit_notes(month=None):
+    """Debit notes for goods sent back to suppliers."""
+    from operations.models import PurchaseReturn
+
+    rows = []
+    for ret in PurchaseReturn.objects.active().order_by("-id"):
+        if month and (ret.return_date or "")[:7] != month:
+            continue
+        gst = float(ret.gst_amount or 0)
+        rows.append({
+            "debitNoteNumber": ret.debit_note_number, "debitNoteDate": ret.return_date,
+            "receiptNumber": ret.receipt_number, "supplierName": ret.supplier_name,
+            "supplierGstin": (ret.extra or {}).get("supplierGstin") or "",
+            "taxableValue": round(float(ret.taxable_amount or 0), 2),
+            "cgst": round(gst / 2, 2), "sgst": round(gst / 2, 2), "totalGst": round(gst, 2),
+            "noteValue": round(float(ret.total_amount or 0), 2),
+        })
+    return rows
+
+
+def _purchase_due(p):
+    from operations.purchase_returns import purchase_due
+
+    return float(purchase_due(p))
+
+
+def _cancelled_count(month=None):
+    qs = TaxInvoice.objects.filter(status="CANCELLED")
+    if month:
+        qs = qs.filter(invoice_date__startswith=month)
+    return qs.count()
+
+
 def ca_overview(query=None):
     invoices = _branch_invoices(query)
     purchases = list(PurchaseReceipt.objects.active())
     expenses = list(Expense.objects.active())
     old_gold = list(OldGoldVoucher.objects.active())
 
-    total_sales = sum(float(i.total_amount) for i in invoices)
-    total_taxable = sum(float(i.taxable_amount) for i in invoices)
-    output_gst = sum(float(i.gst_amount) for i in invoices)
-    total_purchases = sum(float(p.total_amount) for p in purchases)
+    # Net of sales returns (credit notes).
+    total_sales = sum(float(i.total_amount) - float(credit_note_total(i)) for i in invoices)
+    total_taxable = sum(float(i.taxable_amount) - float(credit_note_taxable(i)) for i in invoices)
+    output_gst = sum(float(i.gst_amount) for i in invoices) - sum(
+        float(credit_note_total(i) - credit_note_taxable(i)) for i in invoices)
+    total_purchases = sum(float(p.total_amount) - float((p.extra or {}).get("debitNoteTotal") or 0) for p in purchases)
     total_expenses = sum(float(e.amount) for e in expenses if e.category != LOAN_PRINCIPAL_CATEGORY)
     total_old_gold = sum(float(v.total_valuation_amount) for v in old_gold)
 
@@ -81,10 +146,18 @@ def gstr1_report(query=None):
         else:
             b2c.append(row)
 
+    credit_notes = _credit_notes(month_filter)
+    cn_taxable = round(sum(r["taxableValue"] for r in credit_notes), 2)
+    cn_gst = round(sum(r["totalGst"] for r in credit_notes), 2)
     return {
         "b2b": b2b,
         "b2c": b2c,
+        "creditNotes": credit_notes,
         "summary": {
+            "creditNoteCount": len(credit_notes),
+            "creditNoteTaxable": cn_taxable,
+            "creditNoteGst": cn_gst,
+            "cancelledInvoiceCount": _cancelled_count(month_filter),
             "b2bCount": len(b2b),
             "b2cCount": len(b2c),
             "totalTaxable": round(sum(r["taxableValue"] for r in b2b + b2c), 2),
@@ -103,14 +176,24 @@ def gstr3b_report(query=None):
         invoices = [i for i in invoices if _inv_month(i) == month_filter]
         purchases = [p for p in purchases if (p.receipt_date or "")[:7] == month_filter]
 
-    out_taxable = sum(float(i.taxable_amount) for i in invoices)
-    out_gst = sum(float(i.gst_amount) for i in invoices)
-    in_taxable = sum(float(p.total_amount) for p in purchases)
-    # Estimate 3% input tax credit on documented jewellery/bullion receipts if not explicit in extra
-    in_itc = sum(
-        float((p.extra or {}).get("gstAmount", float(p.total_amount) * 0.03))
-        for p in purchases
-    )
+    # Sales returns (credit notes) reduce the tax on outward supplies.
+    credit_notes = _credit_notes(month_filter)
+    out_taxable = sum(float(i.taxable_amount) for i in invoices) - sum(r["taxableValue"] for r in credit_notes)
+    out_gst = sum(float(i.gst_amount) for i in invoices) - sum(r["totalGst"] for r in credit_notes)
+    # Input tax credit: the GST on each purchase bill (taxAmount, saved by the
+    # purchase screens); only old bills without it fall back to a 3% estimate.
+    def _purchase_gst(p):
+        extra = p.extra or {}
+        for key in ("taxAmount", "gstAmount"):
+            if extra.get(key) not in (None, ""):
+                return float(extra[key] or 0)
+        return float(p.total_amount) * 0.03
+
+    # Debit notes (goods sent back to suppliers) in the month reduce ITC.
+    debit_notes = _debit_notes(month_filter)
+    in_taxable = sum(float(p.total_amount) - _purchase_gst(p) for p in purchases) - sum(
+        r["taxableValue"] for r in debit_notes)
+    in_itc = sum(_purchase_gst(p) for p in purchases) - sum(r["totalGst"] for r in debit_notes)
 
     net_payable = max(0.0, round(out_gst - in_itc, 2))
     return {
@@ -129,6 +212,7 @@ def gstr3b_report(query=None):
             "totalItc": round(in_itc, 2),
         },
         "netTaxPayable": net_payable,
+        "debitNotes": debit_notes,
     }
 
 
@@ -211,7 +295,7 @@ def ageing_report(query=None):
     payable_rows = []
 
     for inv in invoices:
-        bal = max(0.0, float(inv.total_amount) - float(inv.paid_amount) - float(inv.refunded_amount))
+        bal = float(amount_due(inv))
         if bal <= 0.01:
             continue
         try:
@@ -231,7 +315,7 @@ def ageing_report(query=None):
         })
 
     for pur in purchases:
-        bal = max(0.0, float(pur.total_amount) - float(pur.paid_amount))
+        bal = _purchase_due(pur)
         if bal <= 0.01:
             continue
         try:
@@ -267,7 +351,7 @@ def balance_sheet_report(query=None):
     inventory_assets = round(stock["jewelleryCostValue"] + stock["bullionValue"] + stock["diamondValue"], 2)
 
     invoices = list(TaxInvoice.objects.active())
-    receivables = round(sum(max(0.0, float(i.total_amount) - float(i.paid_amount) - float(i.refunded_amount)) for i in invoices), 2)
+    receivables = round(sum(float(amount_due(i)) for i in invoices), 2)
 
     cash_entries = list(PartyLedgerEntry.objects.active().filter(payment_mode__icontains="cash"))
     cash_balance = max(0.0, round(
@@ -283,7 +367,7 @@ def balance_sheet_report(query=None):
     )
 
     purchases = list(PurchaseReceipt.objects.active())
-    payables = round(sum(max(0.0, float(p.total_amount) - float(p.paid_amount)) for p in purchases), 2)
+    payables = round(sum(_purchase_due(p) for p in purchases), 2)
     loans = round(sum(float(l.outstanding_principal) for l in BusinessLoan.objects.active()), 2)
     scheme_liability = round(sum(float(s.total_paid_amount) for s in SchemeEnrollment.objects.active().exclude(status="REDEEMED")), 2)
     wallet_liability = round(sum(float(c.wallet_balance) for c in CustomerProfile.objects.active()), 2)
@@ -318,8 +402,10 @@ def cash_flow_report(query=None):
     expenses = list(Expense.objects.active())
     old_gold = list(OldGoldVoucher.objects.active())
 
-    inflows_sales = round(sum(float(i.paid_amount) for i in invoices), 2)
-    outflows_purchases = round(sum(float(p.paid_amount) for p in purchases), 2)
+    # Money kept: paid less paid back (sales refunds / supplier refunds on debit notes).
+    inflows_sales = round(sum(float(i.paid_amount) - float(i.refunded_amount or 0) for i in invoices), 2)
+    outflows_purchases = round(sum(float(p.paid_amount) - float((p.extra or {}).get("refundReceived") or 0)
+                                   for p in purchases), 2)
     outflows_expenses = round(sum(float(e.amount) for e in expenses), 2)
     outflows_old_gold = round(sum(float(v.total_valuation_amount) for v in old_gold if v.settlement_type == "CASH_PAYOUT"), 2)
     net_operating_cash = round(inflows_sales - outflows_purchases - outflows_expenses - outflows_old_gold, 2)

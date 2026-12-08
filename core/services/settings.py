@@ -77,6 +77,9 @@ DEFAULT_INVENTORY_STATUS_OPTIONS = [
     {"id": "ON_APPROVAL", "label": "On Memo", "color": "bg-purple-50 text-purple-800 border-purple-200"},
     {"id": "AT_HALLMARKING", "label": "At Hallmarking", "color": "bg-indigo-50 text-indigo-800 border-indigo-200"},
     {"id": "SOLD", "label": "Sold", "color": "bg-rose-600 text-white border-rose-700"},
+    {"id": "QC_HOLD", "label": "Returned - QC check", "color": "bg-orange-50 text-orange-800 border-orange-200"},
+    {"id": "IN_REPAIR", "label": "In Repair", "color": "bg-yellow-50 text-yellow-800 border-yellow-200"},
+    {"id": "SCRAP", "label": "Scrap", "color": "bg-slate-200 text-slate-700 border-slate-300"},
 ]
 
 DEFAULT_DYNAMIC_BRANCHES = {

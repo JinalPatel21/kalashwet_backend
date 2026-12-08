@@ -152,6 +152,12 @@ def list_operations_resource(resource, query_params=None):
     return rows
 
 
+def _purchase_returns_list():
+    from operations.purchase_returns import list_purchase_returns
+
+    return list_purchase_returns()
+
+
 def operations_desk():
     return {
         "branches": BranchSerializer(Branch.objects.active(), many=True).data,
@@ -159,6 +165,7 @@ def operations_desk():
         "purchaseOrders": PurchaseOrderSerializer(PurchaseOrder.objects.active(), many=True).data,
         "purchases": PurchaseReceiptSerializer(PurchaseReceipt.objects.active(), many=True).data,
         "returns": SalesReturnSerializer(SalesReturn.objects.active(), many=True).data,
+        "purchaseReturns": _purchase_returns_list(),
         "repairs": RepairJobSerializer(RepairJob.objects.active(), many=True).data,
         "transfers": StockTransferSerializer(StockTransfer.objects.active(), many=True).data,
         "approvalMemos": ApprovalMemoSerializer(ApprovalMemo.objects.active(), many=True).data,
@@ -474,6 +481,12 @@ def create_operations_resource(resource, payload):
         post_purchase_to_party(receipt)
         return PurchaseReceiptSerializer(receipt).data
 
+    if resource == "returns" and data.get("lineIndex") not in (None, ""):
+        # A return of one bill line: credit note, refund and stock (billing/lifecycle.py).
+        from billing.lifecycle import create_sales_return
+
+        return SalesReturnSerializer(create_sales_return(data)).data
+
     if resource == "returns":
         invoice = _get_object_by_pk(TaxInvoice, data.get("invoiceId") or data.get("invoice_id") or "")
         qc_status = data.get("qcStatus") or data.get("qc_status") or "PENDING_QC"
@@ -700,17 +713,17 @@ def update_operations_resource(resource, pk, action=None, payload=None):
         return serializer_cls(obj).data
 
     if resource == "returns":
-        _apply_updates(
-            obj,
-            [
-                (["qcStatus", "qc_status"], "qc_status", None),
-                (["refundAmount", "refund_amount"], "refund_amount", _to_dec),
-                (["restockCategory", "restock_category"], "restock_category", None),
-                (["restockItemId", "restock_item_id"], "restock_item_id", str),
-                (["reason"], "reason", None),
-            ],
-            data,
-        )
+        fields = [
+            (["qcStatus", "qc_status"], "qc_status", None),
+            (["refundAmount", "refund_amount"], "refund_amount", _to_dec),
+            (["restockCategory", "restock_category"], "restock_category", None),
+            (["restockItemId", "restock_item_id"], "restock_item_id", str),
+            (["reason"], "reason", None),
+        ]
+        if (obj.extra or {}).get("creditNoteNumber"):
+            # An issued credit note: only its QC result can change.
+            fields = fields[:1]
+        _apply_updates(obj, fields, data)
         if obj.qc_status == "PASSED" and not obj.restocked and obj.restock_item_id:
             if _set_stock_status(obj.restock_category, obj.restock_item_id, status_val="IN_STOCK"):
                 obj.restocked = True
@@ -815,6 +828,11 @@ def delete_operations_resource(resource, pk):
     obj = _get_object_by_pk(model, pk)
     if not obj:
         return False
+    if resource == "returns" and (obj.extra or {}).get("creditNoteNumber"):
+        # Its refund, stock move and GST credit note are already booked.
+        raise ValueError("A credit note can't be deleted once issued.")
+    if resource == "purchases" and (obj.extra or {}).get("debitNoteTotal"):
+        raise ValueError("This purchase bill has a debit note (goods sent back), so it can't be deleted.")
     obj.is_active = False
     obj.save(update_fields=["is_active", "updated_at"])
     return True
@@ -871,6 +889,14 @@ def record_supplier_payment(supplier_pk, payload):
 
     supplier.balance_due = max(Decimal("0.00"), supplier.balance_due - amount)
     supplier.save(update_fields=["balance_due", "updated_at"])
+
+    # Paid against one purchase bill: that bill's due goes down too.
+    purchase_id = str(data.get("purchaseId") or data.get("purchase_id") or "")
+    purchase = PurchaseReceipt.objects.active().select_for_update().filter(
+        pk=int(purchase_id), supplier=supplier).first() if purchase_id.isdigit() else None
+    if purchase is not None:
+        purchase.paid_amount = _to_dec(purchase.paid_amount) + amount
+        purchase.save(update_fields=["paid_amount", "updated_at"])
 
     party = party_for_supplier(supplier)
     PartyLedgerEntry.objects.create(

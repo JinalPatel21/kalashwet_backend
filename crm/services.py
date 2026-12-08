@@ -137,7 +137,7 @@ def get_crm_overview():
     spend_by_phone = {}
     spend_by_name = {}
     for inv in invoices:
-        total = float(inv.total_amount or 0)
+        total = float(inv.total_amount or 0) - float((inv.metadata or {}).get("creditNoteTotal") or 0)
         phone = (inv.customer_phone or "").strip()
         name = (inv.customer_name or "").strip().lower()
         if phone:
