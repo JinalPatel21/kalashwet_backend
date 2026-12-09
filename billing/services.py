@@ -128,8 +128,44 @@ def convert_quotation(quotation_id, payload):
 
     q_data = QuotationSerializer(quotation).data
     body = dict(payload)
+    snapshot = q_data.get("pricingSnapshot") if isinstance(q_data.get("pricingSnapshot"), dict) else {}
+    q_items = q_data.get("items") if isinstance(q_data.get("items"), list) else []
+    lead_item = dict(q_items[0]) if q_items and isinstance(q_items[0], dict) else {}
+    quoted_purity = (
+        body.get("purity")
+        or (body.get("specs") or {}).get("purity")
+        or q_data.get("purity")
+        or snapshot.get("metalPurity")
+        or lead_item.get("goldPurity")
+        or "18K"
+    )
+    quoted_specs = dict(q_data.get("specs") or {})
+    quoted_specs.setdefault("purity", quoted_purity)
+    if lead_item.get("category") and not quoted_specs.get("category"):
+        quoted_specs["category"] = lead_item["category"]
+    if lead_item.get("metalTone") and not quoted_specs.get("color"):
+        quoted_specs["color"] = lead_item["metalTone"]
+    if snapshot.get("goldRatePerGram") and not quoted_specs.get("goldRatePerGram"):
+        quoted_specs["goldRatePerGram"] = snapshot["goldRatePerGram"]
+    if snapshot.get("diamondQuality") and not quoted_specs.get("stonePreference"):
+        quoted_specs["stonePreference"] = snapshot["diamondQuality"]
+    if q_items:
+        if not quoted_specs.get("grossWeightGrams"):
+            quoted_specs["grossWeightGrams"] = round(sum(number(it.get("grossWeightGrams")) for it in q_items if isinstance(it, dict)), 3)
+        if not quoted_specs.get("netWeightGrams"):
+            quoted_specs["netWeightGrams"] = round(sum(number(it.get("netWeightGrams")) for it in q_items if isinstance(it, dict)), 3)
+        if not quoted_specs.get("diamondCarats"):
+            quoted_specs["diamondCarats"] = round(sum(number(it.get("diamondCarats")) for it in q_items if isinstance(it, dict)), 3)
+        if not quoted_specs.get("diamondPieces"):
+            quoted_specs["diamondPieces"] = int(sum(number(it.get("diamondPieces")) for it in q_items if isinstance(it, dict)))
+    if isinstance(body.get("specs"), dict):
+        quoted_specs.update(body["specs"])
     order = save_manufacturing_order({
         **q_data,
+        "purity": quoted_purity,
+        "title": lead_item.get("description") or lead_item.get("title") or q_data.get("title") or "Custom Order",
+        "designNumber": lead_item.get("designNumber") or q_data.get("designNumber") or "",
+        "specs": quoted_specs,
         **body,
         "orderNumber": body.get("orderNumber") or make_code("KS-ORD"),
         "status": "BOOKED",

@@ -169,16 +169,20 @@ class TaxInvoiceSerializer(serializers.ModelSerializer):
                 raise serializers.ValidationError({"paymentSplits": "Add at least one payment row (mode and amount)."})
             meta["paymentSplits"] = posting.splits_for_storage(rows)
             validated_data["metadata"] = meta
-        # Only the cash part counts toward the ₹2 lakh limit (a split bill can mix cash and bank).
-        if posting.cash_in_payment(meta, paid) >= 200000:
+        from core.services.settings import tax_amount
+
+        # Only the cash part counts toward the cash limit (a split bill can mix cash and bank).
+        cash_limit = tax_amount("cashReceiptLimit")
+        if cash_limit > 0 and posting.cash_in_payment(meta, paid) >= cash_limit:
             raise serializers.ValidationError({
-                "paidAmount": "Income Tax Section 269ST prohibits cash receipts of ₹2,00,000 or more on a single invoice."
+                "paidAmount": f"Income Tax Section 269ST: cash of Rs.{cash_limit:,.0f} or more on a single bill is not allowed."
             })
         gstin = (validated_data.get("customer_gstin") or "").strip()
         cust_pan = str(meta.get("customerPan") or (meta.get("customer") or {}).get("panNumber") or "").strip()
-        if total >= 200000 and not gstin and not cust_pan and meta.get("enforcePmlaPan"):
+        pan_limit = tax_amount("panRequiredAbove")
+        if pan_limit > 0 and total >= pan_limit and not gstin and not cust_pan and meta.get("enforcePmlaPan"):
             raise serializers.ValidationError({
-                "customerPan": "PMLA KYC requires Customer PAN or GSTIN for invoices of ₹2,00,000 or more."
+                "customerPan": f"PMLA KYC: customer PAN or GSTIN is needed for bills of Rs.{pan_limit:,.0f} or more."
             })
 
     def _create_invoice(self, validated_data):
@@ -404,7 +408,9 @@ class TaxInvoiceSerializer(serializers.ModelSerializer):
         merged["isCancelled"] = instance.status == "CANCELLED"
         from billing.lifecycle import is_locked
         merged["isLocked"] = is_locked(instance, self.context.get("lock_date")) if "lock_date" in self.context else is_locked(instance)
-        merged.setdefault("hsnCode", "7113")
+        if not merged.get("hsnCode"):
+            from core.services.settings import tax_value
+            merged["hsnCode"] = tax_value("hsnCode", self.context.get("settings_data"))
         gst_rate = float(data.get("gstRate") or 0)
         gst_amt = float(data.get("gstAmount") or 0)
         is_inter = merged.get("supplyType") == "INTER_STATE"

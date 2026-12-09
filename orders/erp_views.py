@@ -5,6 +5,7 @@ from django.db import transaction
 from rest_framework.response import Response
 
 from core.base import ERPAPIView, ERPListAPIView, make_code, now_iso
+from core.metals import metal_of_purity
 from karigar.models import PartyLedgerEntry
 from orders.models import JobCard, ManufacturingOrder
 from orders.serializer import JobCardSerializer
@@ -15,6 +16,7 @@ from orders.utils import (
     find_manufacturing_order,
     order_payload,
     save_manufacturing_order,
+    sync_order_advance,
     update_job_card_stage,
 )
 
@@ -165,10 +167,22 @@ def _finite(value):
     return number
 
 
+def _stage_dates(raw_date, now_ts):
+    """Return (YYYY-MM-DD, timestamp) from an explicit date or default to today/now_ts."""
+    today_iso = date.today().isoformat()
+    text = str(raw_date or "").strip()[:10]
+    try:
+        chosen = date.fromisoformat(text).isoformat()
+    except ValueError:
+        chosen = today_iso
+    stage_ts = now_ts if chosen == today_iso else f"{chosen}T12:00:00"
+    return chosen, stage_ts
+
+
 def _workflow_conflict(instance, workflow, action):
     """Return (message, extra) when `action` would repeat or skip a step, else None."""
     factory = workflow.get("factoryData") or workflow.get("factoryIssue") or {}
-    issued = bool(factory.get("issuedAt")) or JobCard.objects.active().filter(order=instance).exists()
+    issued = bool(factory.get("issuedAt")) or JobCard.objects.active().filter(order=instance).exclude(status="BOOKED").exists()
     if action == "issue-factory" and issued:
         return "Metal has already been issued to the factory for this order.", {}
     if action == "receive-factory":
@@ -236,6 +250,7 @@ class ERPOrdersView(ERPAPIView):
             return self.error("Order not found.", 404)
         instance.status = request.data.get("status", instance.status)
         instance.save(update_fields=["status", "updated_at"])
+        sync_order_advance(instance)  # a cancelled order's advance leaves the cashbook
         if str(instance.status).upper() in ("FACTORY_RECEIVED", "DELIVERED") and (instance.customer_phone or instance.customer_email):
             try:
                 from crm.services import dispatch_notification
@@ -259,6 +274,7 @@ class ERPOrdersView(ERPAPIView):
         instance.is_active = False
         instance.save(update_fields=["is_active", "updated_at"])
         JobCard.objects.active().filter(order=instance).update(is_active=False)
+        sync_order_advance(instance)  # its advance leaves the cashbook too
         return self.respond(message="Order deleted.")
 
     @transaction.atomic
@@ -284,6 +300,8 @@ class ERPOrdersView(ERPAPIView):
             instance.status = "IN_FACTORY_PRODUCTION"
             raw_gold_wt = max(0.0, _finite(body.get("issuedGoldWeight") or 0))
             target_purity_label = body.get("purity") or instance.purity or "18K"
+            if body.get("purity"):
+                instance.purity = str(target_purity_label)
             bullion_batch_id = str(body.get("bullionBatchId") or "").strip()
             conversion_mode = str(body.get("purityConversionMode") or "DIRECT").strip().upper()
             dia_items = body.get("diamondItems") or []
@@ -302,23 +320,32 @@ class ERPOrdersView(ERPAPIView):
                 )
 
             target_pct = resolve_purity_percentage(target_purity_label, default="100")
+            # Silver orders (purity 925, 999, ...) issue silver bars and go on the karigar's silver balance.
+            order_metal = metal_of_purity(target_purity_label)
+            metal_word = "Silver" if order_metal == "SILVER" else "Gold"
 
+            batch_pct = Decimal(str(selected_batch.purity_percentage or 99.9)) if selected_batch is not None else target_pct
             if gold_wt > 0:
-                fine_gold_wt = (gold_wt * target_pct / Decimal("100")).quantize(Decimal("0.001"))
-                if conversion_mode == "CONVERT_TO_BATCH" and selected_batch is not None:
-                    batch_pct = Decimal(str(selected_batch.purity_percentage or 99.9))
-                    if batch_pct > 0:
-                        vault_deduct_wt = (fine_gold_wt * Decimal("100") / batch_pct).quantize(Decimal("0.001"))
+                if conversion_mode == "CONVERT_TO_BATCH" and selected_batch is not None and batch_pct > 0:
+                    fine_gold_wt = (gold_wt * target_pct / Decimal("100")).quantize(Decimal("0.001"))
+                    vault_deduct_wt = (fine_gold_wt * Decimal("100") / batch_pct).quantize(Decimal("0.001"))
+                    issued_pct = target_pct
                 else:
                     conversion_mode = "DIRECT"
+                    issued_pct = batch_pct if selected_batch is not None else target_pct
+                    fine_gold_wt = (gold_wt * issued_pct / Decimal("100")).quantize(Decimal("0.001"))
+            else:
+                issued_pct = target_pct
 
             karigar_name = body.get("karigarName") or "Workshop Karigar"
             karigar_id = str(body.get("karigarId") or "")
+            issued_date, issued_ts = _stage_dates(body.get("issuedDate") or body.get("date"), now_ts)
             workflow["factoryData"] = {
                 **body,
                 "issuedGoldWeight": raw_gold_wt,
                 "deductedVaultGoldGrams": float(vault_deduct_wt),
                 "fineGoldGrams": float(fine_gold_wt),
+                "issuedPurityPercentage": float(issued_pct),
                 "bullionBatchId": str(selected_batch.pk) if selected_batch else bullion_batch_id,
                 "bullionBatchNumber": selected_batch.batch_number if selected_batch else "",
                 "bullionBatchPurity": float(selected_batch.purity_percentage) if selected_batch else None,
@@ -327,7 +354,8 @@ class ERPOrdersView(ERPAPIView):
                 "diamondCarats": round(dia_cts, 3),
                 "issuedDiamondPieces": dia_pcs,
                 "diamondPieces": dia_pcs,
-                "issuedAt": now_ts,
+                "issuedDate": issued_date,
+                "issuedAt": issued_ts,
             }
             if gold_wt > 0:
                 issue_note = f"Issued to {karigar_name}"
@@ -341,6 +369,7 @@ class ERPOrdersView(ERPAPIView):
                     reference_number=instance.order_number,
                     note=issue_note,
                     batch_id=bullion_batch_id or None,
+                    metal=order_metal,
                 )
                 ledger_extra = {
                     "vaultDeductedGrams": float(vault_deduct_wt),
@@ -355,18 +384,19 @@ class ERPOrdersView(ERPAPIView):
                     party_id=int(karigar_id) if karigar_id.isdigit() else None,
                     party_name=karigar_name,
                     party_type="KARIGAR",
-                    entry_date=date.today().isoformat(),
+                    entry_date=issued_date,
                     category="GOLD_ISSUE",
                     transaction_type="DEBIT",
                     gold_weight_grams=gold_wt,
                     gold_purity=target_purity_label,
+                    metal=order_metal,
                     order_id=str(instance.pk),
                     design_number=instance.design_number,
                     description=(
-                        f"Gold issued for {instance.order_number} "
+                        f"{metal_word} issued for {instance.order_number} "
                         f"({raw_gold_wt:.3f}g {target_purity_label} from {selected_batch.batch_number})"
                         if selected_batch is not None
-                        else f"Gold issued for {instance.order_number}"
+                        else f"{metal_word} issued for {instance.order_number}"
                     ),
                     extra=ledger_extra,
                 )
@@ -395,7 +425,7 @@ class ERPOrdersView(ERPAPIView):
                     party_id=int(karigar_id) if karigar_id.isdigit() else None,
                     party_name=karigar_name,
                     party_type="KARIGAR",
-                    entry_date=date.today().isoformat(),
+                    entry_date=issued_date,
                     category="DIAMOND_ISSUE",
                     transaction_type="DEBIT",
                     diamond_carats=cts,
@@ -424,12 +454,13 @@ class ERPOrdersView(ERPAPIView):
                     party_id=int(karigar_id) if karigar_id.isdigit() else None,
                     party_name=karigar_name,
                     party_type="KARIGAR",
-                    entry_date=date.today().isoformat(),
+                    entry_date=issued_date,
                     category="BHAV_CUT" if is_bhav_cut else "ADVANCE_PAID",
                     transaction_type="DEBIT",
                     amount=cash_adv,
                     gold_weight_grams=bhav_grams if is_bhav_cut else Decimal("0"),
                     gold_purity=(body.get("bhavPurity") or body.get("purity") or instance.purity or "24K") if is_bhav_cut else "",
+                    metal=metal_of_purity(body.get("bhavPurity") or body.get("purity") or instance.purity or "24K") if is_bhav_cut else "GOLD",
                     bhav_rate_per_gram=bhav_rate if is_bhav_cut else Decimal("0"),
                     payment_mode=body.get("paymentMode") or "Cash",
                     order_id=str(instance.pk),
@@ -457,7 +488,7 @@ class ERPOrdersView(ERPAPIView):
                     {"name": s, "status": "IN_PROGRESS" if idx == 0 else "PENDING", "karigarName": karigar_name}
                     for idx, s in enumerate(stage_names)
                 ],
-                issued_at=now_ts,
+                issued_at=issued_ts,
             )
         elif action == "receive-factory":
             instance.status = "FACTORY_RECEIVED"
@@ -472,14 +503,17 @@ class ERPOrdersView(ERPAPIView):
             # loose diamonds into the lot they came from.
             unused_wt = max(0.0, _finite(body.get("unusedGoldWeight") or 0))
             unused_dia = [i for i in (body.get("unusedDiamonds") or []) if isinstance(i, dict)]
-            if ret_wt + scrap_wt + unused_wt > issued_wt * 1.1 + 0.001 and issued_wt > 0:
-                raise StockRuleError("Finished, scrap and unused gold together exceed the gold issued.")
-            loss_wt = max(0.0, round(issued_wt - ret_wt - scrap_wt - unused_wt, 3))
             karigar_name = prev_factory.get("karigarName") or "Workshop Karigar"
             karigar_id = str(prev_factory.get("karigarId") or "")
-            from inventory.services import receive_bullion, resolve_purity_percentage, return_diamonds
+            from inventory.services import issued_gold_profile, receive_bullion, resolve_purity_percentage, return_diamonds
             conversion_mode = str(prev_factory.get("purityConversionMode") or "DIRECT").upper()
             order_purity_label = prev_factory.get("purity") or instance.purity or ""
+            order_purity_pct = resolve_purity_percentage(order_purity_label, default="100") if order_purity_label else Decimal("100")
+            returned_purity_label = body.get("returnedPurity") or body.get("returnedGoldPurity") or order_purity_label
+            ret_purity_pct = resolve_purity_percentage(
+                body.get("returnedPurityPercentage") if body.get("returnedPurityPercentage") not in (None, "") else returned_purity_label,
+                default=str(order_purity_pct),
+            ) or order_purity_pct
             default_return_pct = (
                 resolve_purity_percentage(order_purity_label)
                 if conversion_mode == "CONVERT_TO_BATCH" and order_purity_label
@@ -491,16 +525,48 @@ class ERPOrdersView(ERPAPIView):
             unused_purity_pct = resolve_purity_percentage(
                 body.get("unusedGoldPurityPercentage") if body.get("unusedGoldPurityPercentage") not in (None, "") else body.get("unusedGoldPurity")
             ) or default_return_pct
+
+            batch_issued_pct = _finite(prev_factory.get("issuedPurityPercentage") or prev_factory.get("bullionBatchPurity") or 0)
+            if batch_issued_pct <= 0:
+                profile_purity, _ = issued_gold_profile(instance.order_number)
+                batch_issued_pct = float(profile_purity) if profile_purity else float(order_purity_pct)
+            effective_issued_pct = float(order_purity_pct) if conversion_mode == "CONVERT_TO_BATCH" else batch_issued_pct
+            issued_fine_wt = issued_wt * effective_issued_pct / 100.0
+            scrap_eff_pct = float(scrap_purity_pct) if scrap_purity_pct else effective_issued_pct
+            unused_eff_pct = float(unused_purity_pct) if unused_purity_pct else effective_issued_pct
+            ret_fine_wt = ret_wt * float(ret_purity_pct) / 100.0
+            scrap_fine_wt = scrap_wt * scrap_eff_pct / 100.0
+            unused_fine_wt = unused_wt * unused_eff_pct / 100.0
+            total_back_fine_wt = ret_fine_wt + scrap_fine_wt + unused_fine_wt
+            same_purity = (
+                conversion_mode == "CONVERT_TO_BATCH"
+                or (
+                    abs(effective_issued_pct - float(ret_purity_pct)) <= 0.1
+                    and abs(effective_issued_pct - scrap_eff_pct) <= 0.1
+                    and abs(effective_issued_pct - unused_eff_pct) <= 0.1
+                )
+            )
+            if issued_wt > 0:
+                if same_purity and ret_wt + scrap_wt + unused_wt > issued_wt * 1.1 + 0.001:
+                    raise StockRuleError("Finished, scrap and unused gold together exceed the gold issued.")
+                if not same_purity and total_back_fine_wt > issued_fine_wt * 1.1 + 0.001:
+                    raise StockRuleError("Finished, scrap and unused fine metal together exceed the pure metal issued.")
+            loss_wt = (
+                max(0.0, round(issued_wt - ret_wt - scrap_wt - unused_wt, 3))
+                if same_purity
+                else max(0.0, round((issued_fine_wt - total_back_fine_wt) * 100.0 / effective_issued_pct, 3))
+            )
             source = f"{karigar_name} ({instance.order_number})"
+            order_metal = metal_of_purity(order_purity_label or instance.purity or "18K")
             scrap_batch = receive_bullion(
                 scrap_wt, scrap=True, source=source, reference_number=instance.order_number,
-                purity_percentage=scrap_purity_pct,
+                purity_percentage=scrap_purity_pct, metal=order_metal,
                 note=f"Scrap from {karigar_name}" + (f" ({scrap_purity_pct}%)" if scrap_purity_pct else ""),
             )
             unused_batch = receive_bullion(
                 unused_wt, scrap=False, source=source, reference_number=instance.order_number,
-                purity_percentage=unused_purity_pct,
-                note=f"Unused gold returned by {karigar_name}" + (f" ({unused_purity_pct}%)" if unused_purity_pct else ""),
+                purity_percentage=unused_purity_pct, metal=order_metal,
+                note=f"Unused {'silver' if order_metal == 'SILVER' else 'gold'} returned by {karigar_name}" + (f" ({unused_purity_pct}%)" if unused_purity_pct else ""),
             )
             unused_dia_cts = Decimal("0")
             unused_dia_pcs = 0
@@ -512,8 +578,16 @@ class ERPOrdersView(ERPAPIView):
                                    note=f"Unused diamonds returned by {karigar_name}"):
                     unused_dia_cts += cts
                     unused_dia_pcs += pcs
+            received_date, received_ts = _stage_dates(body.get("receivedDate") or body.get("date"), now_ts)
             workflow["factoryData"] = {
-                **prev_factory, **body, "lossGrams": loss_wt, "receivedAt": now_ts,
+                **prev_factory, **body, "lossGrams": loss_wt,
+                "returnedPurity": returned_purity_label,
+                "returnedPurityPercentage": float(ret_purity_pct),
+                "issuedFineGrams": round(issued_fine_wt, 3),
+                "returnedFineGrams": round(ret_fine_wt, 3),
+                "fineLossGrams": max(0.0, round(issued_fine_wt - total_back_fine_wt, 3)),
+                "receivedDate": received_date,
+                "receivedAt": received_ts,
                 "scrapBatch": scrap_batch.batch_number if scrap_batch else "",
                 "scrapPurityPercentage": float(scrap_batch.purity_percentage) if scrap_batch else (float(scrap_purity_pct) if scrap_purity_pct else None),
                 "unusedGoldBatch": unused_batch.batch_number if unused_batch else "",
@@ -522,23 +596,33 @@ class ERPOrdersView(ERPAPIView):
             }
             labour = _finite(body.get("goldMakingCharges") or 0) + _finite(body.get("diamondSettingCharges") or 0) + _finite(body.get("hallmarkFee") or 0)
             if ret_wt > 0 or scrap_wt > 0 or unused_wt > 0 or ret_dia_cts > 0 or unused_dia_cts > 0 or labour > 0:
+                ledger_total_wt = round(ret_wt + scrap_wt + unused_wt, 3) if same_purity else round(total_back_fine_wt * 100.0 / effective_issued_pct, 3)
+                ledger_finished_wt = round(ret_wt, 3) if same_purity else round(ret_fine_wt * 100.0 / effective_issued_pct, 3)
+                ledger_scrap_wt = round(scrap_wt, 3) if same_purity else round(scrap_fine_wt * 100.0 / effective_issued_pct, 3)
+                ledger_unused_wt = unused_wt if same_purity else round(unused_fine_wt * 100.0 / effective_issued_pct, 3)
                 PartyLedgerEntry.objects.create(
                     voucher_no=make_code("KAR-RET"),
                     party_id=int(karigar_id) if karigar_id.isdigit() else None,
                     party_name=karigar_name,
                     party_type="KARIGAR",
-                    entry_date=date.today().isoformat(),
+                    entry_date=received_date,
                     category="GOLD_RETURN",
                     transaction_type="CREDIT",
-                    gold_weight_grams=Decimal(str(round(ret_wt + scrap_wt + unused_wt, 3))),
+                    gold_weight_grams=Decimal(str(ledger_total_wt)),
                     gold_purity=order_purity_label or "18K",
-                    finished_weight_grams=Decimal(str(round(ret_wt, 3))),
-                    scrap_weight_grams=Decimal(str(round(scrap_wt, 3))),
+                    metal=metal_of_purity(order_purity_label or instance.purity or "18K"),
+                    finished_weight_grams=Decimal(str(ledger_finished_wt)),
+                    scrap_weight_grams=Decimal(str(ledger_scrap_wt)),
                     gold_loss_grams=Decimal(str(loss_wt)),
                     diamond_carats=Decimal(str(round(ret_dia_cts, 3))) + unused_dia_cts,
                     diamond_pieces=ret_dia_pcs + unused_dia_pcs,
                     extra={
-                        "unusedGoldGrams": unused_wt,
+                        "unusedGoldGrams": ledger_unused_wt,
+                        "rawFinishedGrams": round(ret_wt, 3),
+                        "rawScrapGrams": round(scrap_wt, 3),
+                        "rawUnusedGrams": round(unused_wt, 3),
+                        "finishedPurity": returned_purity_label,
+                        "finishedPurityPercentage": float(ret_purity_pct),
                         "unusedDiamondCarats": float(unused_dia_cts),
                         "diamondsSetCarats": round(ret_dia_cts, 3),
                         "scrapPurityPercentage": float(scrap_batch.purity_percentage) if scrap_batch else None,
@@ -574,12 +658,13 @@ class ERPOrdersView(ERPAPIView):
             # Which gold batches and diamond lots this piece was made from.
             materials = material_sources(instance.order_number,
                                          diamonds_set_carats=factory_data.get("diamondCarats"))
+            stock_purity = factory_data.get("purity") or meta_specs.get("purity") or instance.purity or "18K"
             stock = JewelleryStock.objects.create(
                 sku=body.get("sku") or make_code("KW"),
                 tag_number=body.get("tagNumber") or make_code("TAG"),
                 title=instance.title or "Bespoke Jewellery",
                 category=meta_specs.get("category") or (instance.metadata or {}).get("category") or "Rings",
-                gold_purity=factory_data.get("purity") or instance.purity or "18K",
+                gold_purity=stock_purity,
                 gross_weight_grams=Decimal(str(_finite(factory_data.get("returnedGrossWeight") or meta_specs.get("grossWeightGrams") or 0))),
                 net_weight_grams=Decimal(str(_finite(factory_data.get("returnedGoldWeight") or meta_specs.get("netWeightGrams") or 0))),
                 diamond_carats=Decimal(str(_finite(factory_data.get("diamondCarats") or meta_specs.get("diamondCarats") or 0))),
@@ -589,7 +674,7 @@ class ERPOrdersView(ERPAPIView):
                 hallmark_number=body.get("hallmarkNumber") or "",
                 location=body.get("location") or "Showroom Safe Box A",
                 status="IN_STOCK",
-                extra={"materialSources": materials, "orderNumber": instance.order_number},
+                extra={"materialSources": materials, "orderNumber": instance.order_number, "metal": metal_of_purity(stock_purity)},
             )
             StockMovement.objects.create(
                 category="jewellery", item_id=str(stock.pk), sku_or_lot=stock.sku,
@@ -597,10 +682,12 @@ class ERPOrdersView(ERPAPIView):
                 carats_delta=stock.diamond_carats, reference_number=instance.order_number,
                 note=f"Inwarded from {instance.order_number}",
             )
-            workflow["stockData"] = {**body, "stockId": str(stock.pk), "status": "IN_STOCK", "inwardAt": now_ts}
+            inward_date, inward_ts = _stage_dates(body.get("inwardDate") or body.get("date"), now_ts)
+            workflow["stockData"] = {**body, "stockId": str(stock.pk), "status": "IN_STOCK", "inwardDate": inward_date, "inwardAt": inward_ts}
         elif action == "deliver":
             instance.status = "DELIVERED"
-            workflow["deliveryData"] = {**body, "deliveredAt": now_ts}
+            del_date, del_ts = _stage_dates(body.get("deliveryDate") or body.get("date"), now_ts)
+            workflow["deliveryData"] = {**body, "deliveryDate": del_date, "deliveredAt": del_ts}
             stock_id = str((workflow.get("stockData") or {}).get("stockId") or "")
             if stock_id.isdigit():
                 from inventory.models import JewelleryStock
@@ -609,6 +696,7 @@ class ERPOrdersView(ERPAPIView):
             instance.status = "SHIPPED"
             workflow["shippingData"] = {**body, "shippedAt": now_ts}
         elif action == "generate-invoice":
+            from billing import totals as T
             from billing.models import TaxInvoice
             from billing.serializers import TaxInvoiceSerializer
             from core.services.sequences import next_invoice_number
@@ -621,12 +709,42 @@ class ERPOrdersView(ERPAPIView):
             cust_meta = dict(meta.get("customer") or {})
             total_val = _finite(instance.total_amount or (meta.get("financials") or {}).get("totalAmount") or 0)
             paid_amt = _finite(instance.paid_amount or (meta.get("financials") or {}).get("advancePaid") or 0)
-            taxable = round(total_val / (1 + gst_rate / 100.0), 2) if total_val > 0 else 0.0
-            gst_amt = round(total_val - taxable, 2)
-            cgst_amt = round(gst_amt / 2.0, 2)
-            sgst_amt = round(gst_amt - cgst_amt, 2)
-            pay_status = "PAID" if total_val > 0 and paid_amt >= total_val else ("PARTIAL" if paid_amt > 0 else "UNPAID")
+            old_gold_adj = _finite(instance.old_gold_adjustment or 0)
+            settled_amt = min(total_val, paid_amt + old_gold_adj) if total_val > 0 else paid_amt + old_gold_adj
+            place_of_supply = str(body.get("placeOfSupply") or cust_meta.get("stateCode") or T.home_state_code())
+            inter_state = T.is_inter_state({"placeOfSupply": place_of_supply, "supplyType": body.get("supplyType")}, T.home_state_code())
+            split = T.split_inclusive_total(total_val, gst_rate, inter_state=inter_state) if total_val > 0 else {
+                "taxable": Decimal("0"), "gst_rate": Decimal(str(gst_rate)), "gst": Decimal("0"),
+                "cgst": Decimal("0"), "sgst": Decimal("0"), "igst": Decimal("0"), "inter_state": inter_state, "total": Decimal("0"),
+            }
+            taxable = float(split["taxable"])
+            gst_amt = float(split["gst"])
             invoice_items = build_invoice_items_from_order(instance, taxable_total=taxable)
+            if total_val <= 0:
+                # Order booked without a price: bill it from the actual weights and
+                # rates (gold + diamonds + making, to the paisa) instead of saving a
+                # ₹0 bill, and give the order the same price.
+                result = T.compute_from_items(
+                    {"items": invoice_items, "invoiceType": "TAX_INVOICE", "placeOfSupply": place_of_supply},
+                    gst_rate, T.home_state_code(),
+                )
+                if result["total"] <= 0:
+                    return self.error("This order has no price and no gold / diamond / making values. "
+                                      "Enter the order price (or the weights and rates) before making the bill.", 400)
+                line_totals = iter(result["line_totals"])
+                invoice_items = [{**it, "totalAmount": float(next(line_totals))} for it in invoice_items]
+                split = {**result, "gst_rate": result["gst_rate"]}
+                taxable = float(result["taxable"])
+                gst_amt = float(result["gst"])
+                total_val = float(result["total"])
+                instance.total_amount = Decimal(str(total_val))
+                settled_amt = min(total_val, paid_amt + old_gold_adj)
+                instance.balance_due = max(Decimal("0"), Decimal(str(total_val)) - Decimal(str(paid_amt)) - Decimal(str(old_gold_adj)))
+                meta["financials"] = {**(meta.get("financials") or {}), "totalAmount": total_val,
+                                      "pricedAtBilling": True}
+                instance.metadata = meta
+            pay_status = "PAID" if total_val > 0 and settled_amt >= total_val - 0.005 else ("PARTIAL" if settled_amt > 0 else "UNPAID")
+            invoice_date_str = str(body.get("invoiceDate") or body.get("date") or date.today().isoformat())[:10]
 
             customer_obj = {
                 "name": instance.customer_name or cust_meta.get("name") or "",
@@ -635,12 +753,22 @@ class ERPOrdersView(ERPAPIView):
                 "city": cust_meta.get("city") or "",
                 "address": cust_meta.get("address") or cust_meta.get("city") or "",
                 "gstin": cust_meta.get("gstin") or "URP",
+                "stateCode": place_of_supply,
                 "partyType": "B2B" if cust_meta.get("gstin") and cust_meta.get("gstin") != "URP" else "B2C",
             }
+            inv_meta = T.apply_tax_metadata({
+                "invoiceType": "TAX_INVOICE",
+                "hsnCode": hsn_code,
+                "placeOfSupply": place_of_supply,
+                "customer": customer_obj,
+                "orderSpecs": meta.get("specs") or {},
+                **({"oldGoldApplied": old_gold_adj, "linkedCreditTotal": old_gold_adj} if old_gold_adj > 0 else {}),
+                "balanceDue": round(max(0.0, total_val - settled_amt), 2),
+            }, split)
 
             invoice = TaxInvoice.objects.create(
                 invoice_number=next_invoice_number(),
-                invoice_date=date.today().isoformat(),
+                invoice_date=invoice_date_str,
                 status=pay_status,
                 payment_status=pay_status,
                 order=instance,
@@ -654,18 +782,8 @@ class ERPOrdersView(ERPAPIView):
                 gst_rate=Decimal(str(gst_rate)),
                 gst_amount=Decimal(str(gst_amt)),
                 total_amount=Decimal(str(total_val)),
-                paid_amount=Decimal(str(paid_amt)),
-                metadata={
-                    "invoiceType": "TAX_INVOICE",
-                    "hsnCode": hsn_code,
-                    "customer": customer_obj,
-                    "orderSpecs": meta.get("specs") or {},
-                    "cgstRate": gst_rate / 2.0,
-                    "sgstRate": gst_rate / 2.0,
-                    "cgstAmount": cgst_amt,
-                    "sgstAmount": sgst_amt,
-                    "igstAmount": 0.0,
-                },
+                paid_amount=Decimal(str(settled_amt)),
+                metadata=inv_meta,
             )
             instance.status = "COMPLETED_INVOICED"
             workflow["invoiceId"] = str(invoice.pk)
@@ -682,11 +800,12 @@ class ERPOrdersView(ERPAPIView):
             if _finite(instance.total_amount) > 0 and amount > _finite(instance.balance_due) + 0.005:
                 return self.error(f"Payment exceeds the balance due (₹{_finite(instance.balance_due):,.2f}).")
             mode = body.get("paymentMode") or body.get("mode", "Cash")
+            pay_date = str(body.get("date") or date.today().isoformat())[:10]
             payments = list(instance.payments or [])
             payments.append({
                 "id": make_code("pay"),
                 "amount": amount,
-                "date": date.today().isoformat(),
+                "date": pay_date,
                 "mode": mode,
                 "reference": body.get("reference"),
             })
@@ -695,7 +814,7 @@ class ERPOrdersView(ERPAPIView):
             instance.balance_due = Decimal(str(max(0.0, _finite(instance.total_amount) - _finite(instance.paid_amount) - _finite(instance.old_gold_adjustment))))
             PartyLedgerEntry.objects.create(
                 voucher_no=make_code("LED"),
-                entry_date=date.today().isoformat(),
+                entry_date=pay_date,
                 transaction_type="CREDIT",
                 amount=Decimal(str(amount)),
                 category="ORDER_PAYMENT",

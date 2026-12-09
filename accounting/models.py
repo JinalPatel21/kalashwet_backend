@@ -58,6 +58,8 @@ class OldGoldVoucher(ActiveModel):
     payment_mode = models.CharField(max_length=60, blank=True, default="Cash")
     payment_ref = models.CharField(max_length=120, blank=True, default="")
     notes = models.TextField(blank=True, default="")
+    # GOLD or SILVER: old silver (payal, utensils) is bought at the silver rate.
+    metal = models.CharField(max_length=10, default="GOLD", db_index=True)
 
     class Meta:
         ordering = ["-voucher_date", "-id"]
@@ -111,6 +113,7 @@ class RefiningBatch(ActiveModel):
     status = models.CharField(max_length=30, default="AT_REFINERY", db_index=True)  # AT_REFINERY | ASSAYED | INWARDED
     bullion_batch_number = models.CharField(max_length=80, blank=True, default="")
     notes = models.TextField(blank=True, default="")
+    metal = models.CharField(max_length=10, default="GOLD", db_index=True)  # GOLD / SILVER
 
     class Meta:
         ordering = ["-id"]

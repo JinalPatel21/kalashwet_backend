@@ -19,6 +19,7 @@ CREATABLE_LISTS = {
     ("jewellery", "erpCategories"),
     ("metal", "purities"),
     ("metal", "goldColors"),
+    ("metal", "silverColors"),
     ("diamond", "colors"),
     ("diamond", "clarities"),
     ("diamond", "shapes"),
@@ -82,7 +83,108 @@ DEFAULT_INVENTORY_STATUS_OPTIONS = [
     {"id": "SCRAP", "label": "Scrap", "color": "bg-slate-200 text-slate-700 border-slate-300"},
 ]
 
+DEFAULT_DIAMOND_SHAPES = [
+    "Round", "Oval", "Pear", "Princess", "Heart", "Radiant", "Trillion",
+    "Asscher", "Cushion", "Marquise", "Emerald", "Baguette", "Tapered Baguette",
+    "Rose Cut", "Kite", "Hexagon", "Trapezoid", "Bullet", "Briolette", "Half Moon", "Old Mine Cut",
+]
+
+DEFAULT_DIAMOND_SIEVES = [
+    # Round melee sieves & calibrated diameters
+    {"id": "sv-rnd-000", "sieve": "000-0", "mm": "0.80 - 0.90 mm", "avgCt": "0.002", "shapes": ["Round"], "label": "000-0 (0.80 - 0.90 mm)"},
+    {"id": "sv-rnd-00", "sieve": "00-0", "mm": "0.90 - 1.05 mm", "avgCt": "0.004", "shapes": ["Round"], "label": "00-0 (0.90 - 1.05 mm)"},
+    {"id": "sv-rnd-m2", "sieve": "-2 (1-2)", "mm": "1.05 - 1.25 mm", "avgCt": "0.006", "shapes": ["Round"], "label": "-2 (1-2) (1.05 - 1.25 mm)"},
+    {"id": "sv-rnd-26", "sieve": "+2-6.5", "mm": "1.25 - 2.10 mm", "avgCt": "0.020", "shapes": ["Round"], "label": "+2-6.5 (1.25 - 2.10 mm)"},
+    {"id": "sv-rnd-611", "sieve": "+6.5-11", "mm": "2.10 - 2.80 mm", "avgCt": "0.055", "shapes": ["Round"], "label": "+6.5-11 (2.10 - 2.80 mm)"},
+    {"id": "sv-rnd-1114", "sieve": "11-14", "mm": "2.80 - 3.20 mm", "avgCt": "0.100", "shapes": ["Round"], "label": "11-14 (2.80 - 3.20 mm)"},
+    {"id": "sv-rnd-1416", "sieve": "14-16", "mm": "3.20 - 3.60 mm", "avgCt": "0.145", "shapes": ["Round"], "label": "14-16 (3.20 - 3.60 mm)"},
+    {"id": "sv-rnd-sol05", "sieve": "Solitaire 0.50 Ct", "mm": "5.10 mm", "avgCt": "0.500", "shapes": ["Round"], "label": "Solitaire 0.50 Ct (5.10 mm)"},
+    {"id": "sv-rnd-sol10", "sieve": "Solitaire 1.00 Ct", "mm": "6.50 mm", "avgCt": "1.000", "shapes": ["Round"], "label": "Solitaire 1.00 Ct (6.50 mm)"},
+    # Pear calibrated sizes
+    {"id": "sv-pear-3525", "sieve": "Pear 3.5x2.5", "mm": "3.50 x 2.50 mm", "avgCt": "0.110", "shapes": ["Pear"], "label": "Pear 3.5x2.5 (3.50 x 2.50 mm)"},
+    {"id": "sv-pear-4025", "sieve": "Pear 4x2.5", "mm": "4.00 x 2.50 mm", "avgCt": "0.130", "shapes": ["Pear"], "label": "Pear 4x2.5 (4.00 x 2.50 mm)"},
+    {"id": "sv-pear-5030", "sieve": "Pear 5x3", "mm": "5.00 x 3.00 mm", "avgCt": "0.250", "shapes": ["Pear"], "label": "Pear 5x3 (5.00 x 3.00 mm)"},
+    {"id": "sv-pear-6040", "sieve": "Pear 6x4", "mm": "6.00 x 4.00 mm", "avgCt": "0.450", "shapes": ["Pear"], "label": "Pear 6x4 (6.00 x 4.00 mm)"},
+    {"id": "sv-pear-7050", "sieve": "Pear 7x5", "mm": "7.00 x 5.00 mm", "avgCt": "0.750", "shapes": ["Pear"], "label": "Pear 7x5 (7.00 x 5.00 mm)"},
+    {"id": "sv-pear-8050", "sieve": "Pear 8x5", "mm": "8.00 x 5.00 mm", "avgCt": "1.000", "shapes": ["Pear"], "label": "Pear 8x5 (8.00 x 5.00 mm)"},
+    # Oval calibrated sizes
+    {"id": "sv-oval-4030", "sieve": "Oval 4x3", "mm": "4.00 x 3.00 mm", "avgCt": "0.200", "shapes": ["Oval"], "label": "Oval 4x3 (4.00 x 3.00 mm)"},
+    {"id": "sv-oval-5030", "sieve": "Oval 5x3", "mm": "5.00 x 3.00 mm", "avgCt": "0.280", "shapes": ["Oval"], "label": "Oval 5x3 (5.00 x 3.00 mm)"},
+    {"id": "sv-oval-6040", "sieve": "Oval 6x4", "mm": "6.00 x 4.00 mm", "avgCt": "0.500", "shapes": ["Oval"], "label": "Oval 6x4 (6.00 x 4.00 mm)"},
+    {"id": "sv-oval-7050", "sieve": "Oval 7x5", "mm": "7.00 x 5.00 mm", "avgCt": "0.850", "shapes": ["Oval"], "label": "Oval 7x5 (7.00 x 5.00 mm)"},
+    {"id": "sv-oval-8060", "sieve": "Oval 8x6", "mm": "8.00 x 6.00 mm", "avgCt": "1.300", "shapes": ["Oval"], "label": "Oval 8x6 (8.00 x 6.00 mm)"},
+    # Princess / Square calibrated sizes
+    {"id": "sv-prn-2020", "sieve": "Princess 2x2", "mm": "2.00 x 2.00 mm", "avgCt": "0.050", "shapes": ["Princess", "Square"], "label": "Princess 2x2 (2.00 x 2.00 mm)"},
+    {"id": "sv-prn-2525", "sieve": "Princess 2.5x2.5", "mm": "2.50 x 2.50 mm", "avgCt": "0.090", "shapes": ["Princess", "Square"], "label": "Princess 2.5x2.5 (2.50 x 2.50 mm)"},
+    {"id": "sv-prn-3030", "sieve": "Princess 3x3", "mm": "3.00 x 3.00 mm", "avgCt": "0.170", "shapes": ["Princess", "Square"], "label": "Princess 3x3 (3.00 x 3.00 mm)"},
+    {"id": "sv-prn-4040", "sieve": "Princess 4x4", "mm": "4.00 x 4.00 mm", "avgCt": "0.400", "shapes": ["Princess", "Square"], "label": "Princess 4x4 (4.00 x 4.00 mm)"},
+    {"id": "sv-prn-5050", "sieve": "Princess 5x5", "mm": "5.00 x 5.00 mm", "avgCt": "0.750", "shapes": ["Princess", "Square"], "label": "Princess 5x5 (5.00 x 5.00 mm)"},
+    # Marquise calibrated sizes
+    {"id": "sv-mq-3517", "sieve": "Marquise 3.5x1.75", "mm": "3.50 x 1.75 mm", "avgCt": "0.060", "shapes": ["Marquise"], "label": "Marquise 3.5x1.75 (3.50 x 1.75 mm)"},
+    {"id": "sv-mq-4020", "sieve": "Marquise 4x2", "mm": "4.00 x 2.00 mm", "avgCt": "0.090", "shapes": ["Marquise"], "label": "Marquise 4x2 (4.00 x 2.00 mm)"},
+    {"id": "sv-mq-5025", "sieve": "Marquise 5x2.5", "mm": "5.00 x 2.50 mm", "avgCt": "0.180", "shapes": ["Marquise"], "label": "Marquise 5x2.5 (5.00 x 2.50 mm)"},
+    {"id": "sv-mq-6030", "sieve": "Marquise 6x3", "mm": "6.00 x 3.00 mm", "avgCt": "0.300", "shapes": ["Marquise"], "label": "Marquise 6x3 (6.00 x 3.00 mm)"},
+    {"id": "sv-mq-8040", "sieve": "Marquise 8x4", "mm": "8.00 x 4.00 mm", "avgCt": "0.700", "shapes": ["Marquise"], "label": "Marquise 8x4 (8.00 x 4.00 mm)"},
+    # Emerald / Radiant / Asscher calibrated sizes
+    {"id": "sv-emd-4030", "sieve": "Emerald 4x3", "mm": "4.00 x 3.00 mm", "avgCt": "0.220", "shapes": ["Emerald", "Radiant"], "label": "Emerald 4x3 (4.00 x 3.00 mm)"},
+    {"id": "sv-emd-5035", "sieve": "Emerald 5x3.5", "mm": "5.00 x 3.50 mm", "avgCt": "0.380", "shapes": ["Emerald", "Radiant"], "label": "Emerald 5x3.5 (5.00 x 3.50 mm)"},
+    {"id": "sv-emd-6040", "sieve": "Emerald 6x4", "mm": "6.00 x 4.00 mm", "avgCt": "0.550", "shapes": ["Emerald", "Radiant"], "label": "Emerald 6x4 (6.00 x 4.00 mm)"},
+    {"id": "sv-emd-7050", "sieve": "Emerald 7x5", "mm": "7.00 x 5.00 mm", "avgCt": "1.000", "shapes": ["Emerald", "Radiant"], "label": "Emerald 7x5 (7.00 x 5.00 mm)"},
+    {"id": "sv-ash-4545", "sieve": "Asscher 4.5x4.5", "mm": "4.50 x 4.50 mm", "avgCt": "0.500", "shapes": ["Asscher"], "label": "Asscher 4.5x4.5 (4.50 x 4.50 mm)"},
+    {"id": "sv-ash-5555", "sieve": "Asscher 5.5x5.5", "mm": "5.50 x 5.50 mm", "avgCt": "1.000", "shapes": ["Asscher"], "label": "Asscher 5.5x5.5 (5.50 x 5.50 mm)"},
+    # Baguette & Tapered Baguette sizes
+    {"id": "sv-bag-2512", "sieve": "Baguette 2.5x1.25", "mm": "2.50 x 1.25 mm", "avgCt": "0.030", "shapes": ["Baguette", "Tapered Baguette"], "label": "Baguette 2.5x1.25 (2.50 x 1.25 mm)"},
+    {"id": "sv-bag-3015", "sieve": "Baguette 3x1.5", "mm": "3.00 x 1.50 mm", "avgCt": "0.055", "shapes": ["Baguette", "Tapered Baguette"], "label": "Baguette 3x1.5 (3.00 x 1.50 mm)"},
+    {"id": "sv-bag-4020", "sieve": "Baguette 4x2", "mm": "4.00 x 2.00 mm", "avgCt": "0.130", "shapes": ["Baguette", "Tapered Baguette"], "label": "Baguette 4x2 (4.00 x 2.00 mm)"},
+    {"id": "sv-bag-5025", "sieve": "Baguette 5x2.5", "mm": "5.00 x 2.50 mm", "avgCt": "0.240", "shapes": ["Baguette", "Tapered Baguette"], "label": "Baguette 5x2.5 (5.00 x 2.50 mm)"},
+    # Cushion / Heart / Trillion calibrated sizes
+    {"id": "sv-cus-4040", "sieve": "Cushion 4x4", "mm": "4.00 x 4.00 mm", "avgCt": "0.350", "shapes": ["Cushion"], "label": "Cushion 4x4 (4.00 x 4.00 mm)"},
+    {"id": "sv-cus-5050", "sieve": "Cushion 5x5", "mm": "5.00 x 5.00 mm", "avgCt": "0.700", "shapes": ["Cushion"], "label": "Cushion 5x5 (5.00 x 5.00 mm)"},
+    {"id": "sv-cus-6060", "sieve": "Cushion 6x6", "mm": "6.00 x 6.00 mm", "avgCt": "1.200", "shapes": ["Cushion"], "label": "Cushion 6x6 (6.00 x 6.00 mm)"},
+    {"id": "sv-hrt-4040", "sieve": "Heart 4x4", "mm": "4.00 x 4.00 mm", "avgCt": "0.280", "shapes": ["Heart"], "label": "Heart 4x4 (4.00 x 4.00 mm)"},
+    {"id": "sv-hrt-5050", "sieve": "Heart 5x5", "mm": "5.00 x 5.00 mm", "avgCt": "0.520", "shapes": ["Heart"], "label": "Heart 5x5 (5.00 x 5.00 mm)"},
+    {"id": "sv-hrt-6060", "sieve": "Heart 6x6", "mm": "6.00 x 6.00 mm", "avgCt": "0.950", "shapes": ["Heart"], "label": "Heart 6x6 (6.00 x 6.00 mm)"},
+    {"id": "sv-tri-3030", "sieve": "Trillion 3x3", "mm": "3.00 x 3.00 mm", "avgCt": "0.120", "shapes": ["Trillion"], "label": "Trillion 3x3 (3.00 x 3.00 mm)"},
+    {"id": "sv-tri-5050", "sieve": "Trillion 5x5", "mm": "5.00 x 5.00 mm", "avgCt": "0.480", "shapes": ["Trillion"], "label": "Trillion 5x5 (5.00 x 5.00 mm)"},
+]
+
+DEFAULT_METAL_PURITIES = [
+    {"key": "24K", "label": "24 Karat Gold", "metal": "GOLD", "factor": 0.999, "purityPercentage": 99.9},
+    {"key": "22K", "label": "22 Karat Gold", "metal": "GOLD", "factor": 0.916, "purityPercentage": 91.6},
+    {"key": "18K", "label": "18 Karat Gold", "metal": "GOLD", "factor": 0.75, "purityPercentage": 75.0},
+    {"key": "14K", "label": "14 Karat Gold", "metal": "GOLD", "factor": 0.585, "purityPercentage": 58.5},
+    {"key": "10K", "label": "10 Karat Gold", "metal": "GOLD", "factor": 0.417, "purityPercentage": 41.7},
+    {"key": "9K", "label": "9 Karat Gold", "metal": "GOLD", "factor": 0.375, "purityPercentage": 37.5},
+    {"key": "999", "label": "Silver 999", "metal": "SILVER", "factor": 0.999, "purityPercentage": 99.9},
+    {"key": "925", "label": "Silver 925", "metal": "SILVER", "factor": 0.925, "purityPercentage": 92.5},
+]
+
 DEFAULT_DYNAMIC_BRANCHES = {
+    "diamond": {
+        "colors": ["DEF", "EF", "GH", "IJ", "Fancy Yellow", "Black"],
+        "clarities": ["FL/IF", "VVS", "VS", "SI", "I1"],
+        "shapes": DEFAULT_DIAMOND_SHAPES,
+        "classifications": ["Moissanite", "Lab-Grown (CVD)", "Natural Diamond"],
+        "sieves": DEFAULT_DIAMOND_SIEVES,
+        "mmSizes": [
+            "0.80", "0.90", "1.00", "1.10", "1.20", "1.30", "1.40", "1.50", "1.60", "1.70", "1.80",
+            "1.90", "2.00", "2.10", "2.20", "2.30", "2.40", "2.50", "2.60", "2.70", "2.80", "2.90",
+            "3.00", "3.25", "3.50", "3.75", "4.00", "4.25", "4.50", "4.75", "5.00", "5.50", "6.00",
+            "6.50", "7.00", "7.50", "8.00", "9.00", "10.00",
+        ],
+    },
+    "metal": {
+        "purities": DEFAULT_METAL_PURITIES,
+        "goldColors": ["Yellow Gold", "Rose Gold", "White Gold"],
+        "silverColors": [
+            "Pure Silver",
+            "925 Sterling Silver",
+            "Antique / Oxidised Silver",
+            "White Rhodium",
+            "Rose Plated Silver",
+            "Gold Plated Silver",
+        ],
+    },
     "operations": {
         "paymentModes": ["Cash", "Bank Transfer", "GPay / UPI", "Cheque", "Card"],
         "expenseCategories": [
@@ -199,12 +301,74 @@ DEFAULT_DYNAMIC_BRANCHES = {
 }
 
 
+def _ensure_shape_tagged_sieves(sieves):
+    """Ensure legacy untagged sieve rows have shape tags and fancy-shape calibrated presets exist."""
+    rows = [dict(row) if isinstance(row, dict) else {"sieve": str(row), "label": str(row)} for row in (sieves or [])]
+    if not rows:
+        return deepcopy(DEFAULT_DIAMOND_SIEVES)
+    has_any_shape_tag = any(isinstance(r, dict) and ("shapes" in r or "shape" in r) for r in rows)
+    if not has_any_shape_tag:
+        for r in rows:
+            text = f"{r.get('sieve', '')} {r.get('mm', '')}".lower()
+            if "x" not in text and "×" not in text:
+                r["shapes"] = ["Round"]
+        seen_ids = {str(r.get("id") or r.get("sieve") or "").casefold() for r in rows}
+        for preset in DEFAULT_DIAMOND_SIEVES:
+            ident = str(preset.get("id") or preset.get("sieve") or "").casefold()
+            sieve_name = str(preset.get("sieve") or "").casefold()
+            if ident not in seen_ids and sieve_name not in seen_ids:
+                rows.append(deepcopy(preset))
+                seen_ids.add(ident)
+                seen_ids.add(sieve_name)
+    return rows
+
+
+# Tax and compliance values the shop can change in Settings > Company & Tax.
+# These are only the starting values: every screen and rule reads the saved ones.
+DEFAULT_TAX_VALUES = {
+    "hsnCode": "7113",               # jewellery sold
+    "hsnGoldBullion": "7108",
+    "hsnSilverBullion": "7106",
+    "hsnDiamonds": "7102",           # natural diamonds
+    "hsnLabDiamonds": "7104",        # lab-grown diamonds
+    "cashReceiptLimit": 200000,      # Income Tax sec 269ST: cash on one bill must stay below this
+    "panRequiredAbove": 200000,      # PMLA KYC: PAN / GSTIN needed for bills of this value or more
+}
+
+
+def tax_value(key, settings_data=None):
+    """A tax / compliance value from Settings (falls back to its starting value)."""
+    data = settings_data if settings_data is not None else get_settings_data()
+    value = (data.get("tax") or {}).get(key)
+    return DEFAULT_TAX_VALUES.get(key) if value in (None, "") else value
+
+
+def tax_amount(key, settings_data=None):
+    try:
+        return float(tax_value(key, settings_data) or 0)
+    except (TypeError, ValueError):
+        return float(DEFAULT_TAX_VALUES.get(key) or 0)
+
+
 def _apply_dynamic_defaults(data):
+    tax = data.setdefault("tax", {})
+    for key, default_val in DEFAULT_TAX_VALUES.items():
+        if tax.get(key) in (None, ""):
+            tax[key] = default_val
     for section, defaults_map in DEFAULT_DYNAMIC_BRANCHES.items():
         branch = data.setdefault(section, {})
         for key, default_val in defaults_map.items():
             if not branch.get(key):
                 branch[key] = deepcopy(default_val)
+    # A metal with no purity saved (e.g. silver on an older setup) gets its starting
+    # masters, so silver screens always have purities to pick from.
+    purities = data["metal"]["purities"]
+    saved_metals = {str(p.get("metal") or "GOLD").upper() for p in purities if isinstance(p, dict)}
+    for preset in DEFAULT_METAL_PURITIES:
+        if preset["metal"] not in saved_metals:
+            purities.append(deepcopy(preset))
+    diamond = data.setdefault("diamond", {})
+    diamond["sieves"] = _ensure_shape_tagged_sieves(diamond.get("sieves"))
     jewellery = data.setdefault("jewellery", {})
     if not jewellery.get("erpCategories") and jewellery.get("categories"):
         jewellery["erpCategories"] = deepcopy(jewellery["categories"])

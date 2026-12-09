@@ -5,6 +5,7 @@ from django.db.models import Q
 from accounting.models import Expense
 from billing.models import TaxInvoice
 from core.base import make_code, now_iso
+from core.metals import market_discount_extra
 from inventory.models import BullionStock, DiamondLot, JewelleryStock, StockMovement
 from inventory.serializers import JewelleryStockSerializer
 from karigar.models import PartyAccount, PartyLedgerEntry
@@ -201,8 +202,16 @@ def party_for_supplier(supplier):
     return PartyAccount.objects.active().filter(Q(name__iexact=name) | Q(firm_name__iexact=name)).first() if name else None
 
 
-def _purchase_summary(items):
-    """Carats / grams bought and a one-line description of a purchase bill."""
+def _is_silver_line(raw):
+    from core.metals import SILVER, norm_metal
+
+    cat = str(raw.get("category") or "").lower()
+    return cat == "silver" or norm_metal(raw.get("metal"), default="") == SILVER or "SILVER" in str(raw.get("metalType") or "").upper()
+
+
+def _purchase_summary(items, silver=None):
+    """Carats / grams bought and a one-line description of a purchase bill.
+    Gold grams are returned; silver grams are added to `silver` (a list) when given."""
     carats = Decimal("0"); pieces = 0; grams = Decimal("0"); parts = []
     for raw in items or []:
         if not isinstance(raw, dict):
@@ -215,11 +224,16 @@ def _purchase_summary(items):
             carats += cts; pieces += pcs
             kind = " ".join(x for x in [raw.get("classification") or "", raw.get("shape") or ""] if x).strip()
             parts.append(f"{float(cts):.3f} ct{f' {kind}' if kind else ''}{f' ({pcs} pcs)' if pcs else ''} @ ₹{rate:,.0f}/ct")
-        elif cat in ("bullion", "gold"):
+        elif cat in ("bullion", "gold", "silver"):
             g = _to_dec(raw.get("weightGrams") or 0)
             rate = _to_float(raw.get("ratePerGram") or 0)
-            grams += g
-            parts.append(f"{float(g):.3f} g {raw.get('metalType') or 'gold'} @ ₹{rate:,.0f}/g")
+            if _is_silver_line(raw):
+                if silver is not None:
+                    silver.append(g)
+                parts.append(f"{float(g):.3f} g {raw.get('metalType') or 'silver'} @ ₹{rate:,.2f}/g")
+            else:
+                grams += g
+                parts.append(f"{float(g):.3f} g {raw.get('metalType') or 'gold'} @ ₹{rate:,.0f}/g")
         else:
             parts.append(f"{raw.get('title') or 'Jewellery'} {raw.get('sku') or ''} ({_to_float(raw.get('netWeightGrams')):.3f} g)".replace("  ", " "))
     return carats, pieces, grams, "; ".join(parts)
@@ -234,7 +248,13 @@ def post_purchase_to_party(receipt):
     voucher = f"PUR-{receipt.receipt_number}-{receipt.pk}"
     if PartyLedgerEntry.objects.filter(voucher_no=voucher).exists():
         return None
-    carats, pieces, grams, summary = _purchase_summary(receipt.items)
+    silver_lines = []
+    carats, pieces, grams, summary = _purchase_summary(receipt.items, silver=silver_lines)
+    silver_grams = sum(silver_lines, Decimal("0"))
+    # A silver-only bill goes on the dealer's silver balance; with gold too, gold is the weight shown.
+    metal = "SILVER" if silver_grams > 0 and grams <= 0 else "GOLD"
+    if metal == "SILVER":
+        grams = silver_grams
     tax = _to_float((receipt.extra or {}).get("taxAmount"))
     gst_pct = (receipt.extra or {}).get("gstPercent")
     tax_text = f" + GST{f' {gst_pct}%' if gst_pct not in (None, '') else ''} ₹{tax:,.2f}" if tax else ""
@@ -248,11 +268,13 @@ def post_purchase_to_party(receipt):
         transaction_type="CREDIT",
         amount=receipt.total_amount,
         gold_weight_grams=grams,
+        metal=metal,
         diamond_carats=carats,
         diamond_pieces=pieces,
         payment_mode="Purchase Bill",
         description=f"Purchase bill {receipt.receipt_number}: {summary}{tax_text}"[:300],
-        extra={"purchaseId": str(receipt.pk), "receiptNumber": receipt.receipt_number, "taxAmount": tax, "gstPercent": gst_pct},
+        extra={"purchaseId": str(receipt.pk), "receiptNumber": receipt.receipt_number, "taxAmount": tax, "gstPercent": gst_pct,
+               "silverGrams": float(silver_grams)},
     )
     if receipt.paid_amount and receipt.paid_amount > 0:
         PartyLedgerEntry.objects.create(
@@ -278,11 +300,13 @@ def _create_purchase_stock_items(receipt, items):
         if not isinstance(raw, dict):
             continue
         item_cat = (raw.get("category") or cat).lower()
-        if item_cat in ("bullion", "gold"):
+        if item_cat in ("bullion", "gold", "silver"):
+            is_silver = _is_silver_line({**raw, "category": item_cat})
             stock = BullionStock.objects.create(
-                batch_number=raw.get("batchNumber") or raw.get("batch_number") or make_code("BULL"),
+                batch_number=raw.get("batchNumber") or raw.get("batch_number") or make_code("SLV" if is_silver else "BULL"),
                 barcode=raw.get("barcode") or "",
-                metal_type=raw.get("metalType") or raw.get("metal_type") or "24K Gold Bullion",
+                metal="SILVER" if is_silver else "GOLD",
+                metal_type=raw.get("metalType") or raw.get("metal_type") or ("999 Silver Bullion" if is_silver else "24K Gold Bullion"),
                 purity_percentage=_to_dec(raw.get("purityPercentage") or raw.get("purity_percentage") or 99.9),
                 weight_grams=_to_dec(raw.get("weightGrams") or raw.get("weight_grams") or 0),
                 fine_weight_grams=_to_dec(raw.get("fineWeightGrams") or raw.get("fine_weight_grams") or raw.get("weightGrams") or 0),
@@ -293,6 +317,12 @@ def _create_purchase_stock_items(receipt, items):
                 voucher_number=receipt.receipt_number,
                 location=raw.get("location") or "Main Safe Vault",
                 status="IN_STOCK",
+                # Market rate vs bill rate: the supplier's discount on this bar.
+                extra=market_discount_extra(
+                    raw.get("weightGrams") or raw.get("weight_grams"),
+                    raw.get("ratePerGram") or raw.get("rate_per_gram"),
+                    raw.get("marketRatePerGram"),
+                ),
             )
             StockMovement.objects.create(
                 category="bullion",
@@ -823,6 +853,72 @@ def update_operations_resource(resource, pk, action=None, payload=None):
     return serializer_cls(obj).data
 
 
+def _reverse_purchase_bill(receipt):
+    extra = receipt.extra or {}
+    if extra.get("debitNoteTotal"):
+        raise ValueError("This purchase bill has a debit note (goods sent back), so it can't be deleted.")
+    created_ids = [str(x) for x in (extra.get("createdStockIds") or []) if str(x).isdigit()]
+    items = [raw for raw in (receipt.items or []) if isinstance(raw, dict)]
+    cat_default = (receipt.category or "jewellery").lower()
+
+    stock_targets = []
+    for idx, stock_id in enumerate(created_ids):
+        raw = items[idx] if idx < len(items) else {}
+        item_cat = (raw.get("category") or cat_default).lower()
+        if item_cat in ("bullion", "gold", "silver"):
+            bar = BullionStock.objects.active().select_for_update().filter(pk=int(stock_id)).first()
+            if bar is None:
+                raise ValueError("Stock from this purchase bill has already been removed or modified.")
+            orig_wt = _to_dec(raw.get("weightGrams") or raw.get("weight_grams") or 0)
+            if bar.status != "IN_STOCK" or (orig_wt > 0 and Decimal(str(bar.weight_grams or 0)) < orig_wt):
+                raise ValueError(f"Bullion batch {bar.batch_number} from this bill has already been issued or used.")
+            stock_targets.append(("bullion", bar))
+        elif item_cat in ("diamonds", "diamond"):
+            lot = DiamondLot.objects.active().select_for_update().filter(pk=int(stock_id)).first()
+            if lot is None:
+                raise ValueError("Diamond lot from this purchase bill has already been removed.")
+            if lot.status == "EXHAUSTED" or Decimal(str(lot.available_carats or 0)) < Decimal(str(lot.total_carats or 0)):
+                raise ValueError(f"Diamond lot {lot.lot_number} from this bill has already been issued or used.")
+            stock_targets.append(("diamonds", lot))
+        else:
+            piece = JewelleryStock.objects.active().select_for_update().filter(pk=int(stock_id)).first()
+            if piece is None or piece.status in ("SOLD", "DELIVERED", "IN_TRANSIT", "ON_APPROVAL"):
+                raise ValueError("A finished piece from this purchase bill is already sold, transferred, or on approval.")
+            stock_targets.append(("jewellery", piece))
+
+    for kind, stock_obj in stock_targets:
+        stock_obj.is_active = False
+        stock_obj.save(update_fields=["is_active", "updated_at"])
+        StockMovement.objects.create(
+            category=kind,
+            item_id=str(stock_obj.pk),
+            sku_or_lot=getattr(stock_obj, "batch_number", None) or getattr(stock_obj, "lot_number", None) or getattr(stock_obj, "sku", ""),
+            movement_type="PURCHASE_DELETED",
+            weight_delta=-Decimal(str(getattr(stock_obj, "weight_grams", None) or getattr(stock_obj, "net_weight_grams", 0) or 0)),
+            carats_delta=-Decimal(str(getattr(stock_obj, "available_carats", None) or getattr(stock_obj, "diamond_carats", 0) or 0)),
+            reference_number=receipt.receipt_number,
+            note=f"Purchase bill {receipt.receipt_number} deleted",
+        )
+
+    unpaid = max(Decimal("0.00"), Decimal(str(receipt.total_amount or 0)) - Decimal(str(receipt.paid_amount or 0)))
+    if receipt.supplier_id and unpaid > 0:
+        sup = Supplier.objects.active().select_for_update().filter(pk=receipt.supplier_id).first()
+        if sup:
+            sup.balance_due = max(Decimal("0.00"), Decimal(str(sup.balance_due or 0)) - unpaid)
+            sup.save(update_fields=["balance_due", "updated_at"])
+
+    PartyLedgerEntry.objects.active().filter(
+        Q(extra__purchaseId=str(receipt.pk)) | Q(voucher_no__in=[f"PUR-{receipt.receipt_number}-{receipt.pk}", f"PUR-{receipt.receipt_number}-{receipt.pk}-PAID"])
+    ).update(is_active=False)
+
+    if receipt.purchase_order_id:
+        po = PurchaseOrder.objects.active().filter(pk=receipt.purchase_order_id).first()
+        if po and not PurchaseReceipt.objects.active().filter(purchase_order=po).exclude(pk=receipt.pk).exists():
+            po.status = "OPEN"
+            po.save(update_fields=["status", "updated_at"])
+
+
+@transaction.atomic
 def delete_operations_resource(resource, pk):
     model, _ = RESOURCE_REGISTRY[resource]
     obj = _get_object_by_pk(model, pk)
@@ -831,8 +927,8 @@ def delete_operations_resource(resource, pk):
     if resource == "returns" and (obj.extra or {}).get("creditNoteNumber"):
         # Its refund, stock move and GST credit note are already booked.
         raise ValueError("A credit note can't be deleted once issued.")
-    if resource == "purchases" and (obj.extra or {}).get("debitNoteTotal"):
-        raise ValueError("This purchase bill has a debit note (goods sent back), so it can't be deleted.")
+    if resource == "purchases":
+        _reverse_purchase_bill(obj)
     obj.is_active = False
     obj.save(update_fields=["is_active", "updated_at"])
     return True
@@ -933,7 +1029,9 @@ def preview_einvoice(invoice_id):
     if not invoice:
         return None
     existing = EInvoiceRecord.objects.active().filter(invoice=invoice).first()
-    company = get_settings_data().get("company") or {}
+    settings_data = get_settings_data()
+    company = settings_data.get("company") or {}
+    jewellery_hsn = str((settings_data.get("tax") or {}).get("hsnCode") or "")
     gst_amt = float(invoice.gst_amount or 0)
     taxable = float(invoice.taxable_amount or 0)
     total = float(invoice.total_amount or 0)
@@ -958,7 +1056,7 @@ def preview_einvoice(invoice_id):
             {
                 "SlNo": str(idx),
                 "PrdDesc": it.get("title") or it.get("description") or it.get("category") or "Fine Jewellery",
-                "HsnCd": str(it.get("hsn") or "7113"),
+                "HsnCd": str(it.get("hsn") or it.get("hsnCode") or jewellery_hsn),
                 "Qty": float(it.get("netWeightGrams") or it.get("grossWeightGrams") or 1),
                 "Unit": "GMS",
                 "TotAmt": float(it.get("totalAmount") or it.get("amount") or taxable),
@@ -1090,35 +1188,90 @@ def import_bank_statement_csv(csv_text, bank_account="Primary Current Account"):
 
 @transaction.atomic
 def auto_match_bank_lines():
-    unmatched = list(BankStatementLine.objects.active().filter(matched=False))
+    from accounting.services.rozmel import NON_CASH_CATEGORIES
+
+    active_lines = list(BankStatementLine.objects.active().order_by("statement_date", "id"))
+    used = {(l.matched_source_kind, str(l.matched_source_id)) for l in active_lines if l.matched}
+    unmatched = [l for l in active_lines if not l.matched]
     invoices = list(TaxInvoice.objects.active())
     expenses = list(Expense.objects.active())
+    ledgers = [
+        e for e in PartyLedgerEntry.objects.active()
+        if (e.category or "") not in NON_CASH_CATEGORIES and "cash" not in str(e.payment_mode or "").lower()
+    ]
     matched_count = 0
-    for line in unmatched:
-        if line.credit > 0:
-            match_inv = next(
-                (i for i in invoices if abs(Decimal(str(i.paid_amount or 0)) - line.credit) <= Decimal("1.00")
-                 or abs(Decimal(str(i.total_amount or 0)) - line.credit) <= Decimal("1.00")
-                 or (line.reference and line.reference.lower() in (i.invoice_number or "").lower())),
-                None,
-            )
-            if match_inv:
-                line.matched = True
-                line.matched_source_kind = "INVOICE"
-                line.matched_source_id = str(match_inv.pk)
-                line.save(update_fields=["matched", "matched_source_kind", "matched_source_id", "updated_at"])
-                matched_count += 1
-        elif line.debit > 0:
-            match_exp = next(
-                (e for e in expenses if abs(Decimal(str(e.amount or 0)) - line.debit) <= Decimal("1.00")),
-                None,
-            )
-            if match_exp:
-                line.matched = True
-                line.matched_source_kind = "EXPENSE"
-                line.matched_source_id = str(match_exp.pk)
-                line.save(update_fields=["matched", "matched_source_kind", "matched_source_id", "updated_at"])
-                matched_count += 1
+
+    def _close_amt(a, b):
+        return abs(Decimal(str(a or 0)) - Decimal(str(b or 0))) <= Decimal("1.00")
+
+    def _bind(line, kind, src):
+        nonlocal matched_count
+        line.matched = True
+        line.matched_source_kind = kind
+        line.matched_source_id = str(src.pk)
+        line.save(update_fields=["matched", "matched_source_kind", "matched_source_id", "updated_at"])
+        used.add((kind, str(src.pk)))
+        matched_count += 1
+
+    # Pass 1: exact reference match; Pass 2: amount-based fallback.
+    for strict_ref in (True, False):
+        for line in unmatched:
+            if line.matched:
+                continue
+            ref = (line.reference or "").strip().lower()
+            if strict_ref and not ref:
+                continue
+            if line.credit > 0:
+                match_inv = next(
+                    (
+                        i for i in invoices
+                        if ("INVOICE", str(i.pk)) not in used and (
+                            (ref and ref in (i.invoice_number or "").lower())
+                            or (not strict_ref and (_close_amt(i.paid_amount, line.credit) or _close_amt(i.total_amount, line.credit)))
+                        )
+                    ),
+                    None,
+                )
+                if match_inv:
+                    _bind(line, "INVOICE", match_inv)
+                    continue
+                match_led = next(
+                    (
+                        e for e in ledgers
+                        if e.transaction_type == "CREDIT" and ("LEDGER", str(e.pk)) not in used and (
+                            (ref and ref in (e.voucher_no or "").lower())
+                            or (not strict_ref and _close_amt(e.amount, line.credit))
+                        )
+                    ),
+                    None,
+                )
+                if match_led:
+                    _bind(line, "LEDGER", match_led)
+            elif line.debit > 0:
+                match_exp = None if strict_ref else next(
+                    (
+                        e for e in expenses
+                        if ("EXPENSE", str(e.pk)) not in used
+                        and "cash" not in str(e.payment_mode or "").lower()
+                        and _close_amt(e.amount, line.debit)
+                    ),
+                    None,
+                )
+                if match_exp:
+                    _bind(line, "EXPENSE", match_exp)
+                    continue
+                match_led = next(
+                    (
+                        e for e in ledgers
+                        if e.transaction_type == "DEBIT" and ("LEDGER", str(e.pk)) not in used and (
+                            (ref and ref in (e.voucher_no or "").lower())
+                            or (not strict_ref and _close_amt(e.amount, line.debit))
+                        )
+                    ),
+                    None,
+                )
+                if match_led:
+                    _bind(line, "LEDGER", match_led)
     return {"matchedCount": matched_count, "remainingUnmatched": BankStatementLine.objects.active().filter(matched=False).count()}
 
 

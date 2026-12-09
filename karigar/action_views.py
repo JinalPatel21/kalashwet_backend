@@ -13,7 +13,7 @@ class PartyStatementView(ERPAPIView):
     erp_permission_key = "KARIGAR"
 
     def get(self, request, pk):
-        statement = party_statement(pk)
+        statement = party_statement(pk, up_to=request.query_params.get("upTo") or None)
         return self.respond(statement) if statement else self.error("Party not found.", 404)
 
 

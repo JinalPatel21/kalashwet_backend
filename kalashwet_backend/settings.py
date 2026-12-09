@@ -171,6 +171,7 @@ MIDDLEWARE = [
     'django.contrib.messages.middleware.MessageMiddleware',
     'django.middleware.clickjacking.XFrameOptionsMiddleware',
     'pricing.middleware.MetalRateMemoMiddleware',
+    'kalashwet_backend.middleware.ActivityLogMiddleware',
 ]
 
 ROOT_URLCONF = 'kalashwet_backend.urls'

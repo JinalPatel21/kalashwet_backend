@@ -98,10 +98,14 @@ def partner_summary(config, rows):
     return summary
 
 
-def partner_dashboard():
+def partner_dashboard(up_to=None):
+    """Partner balances; with up_to ('YYYY-MM-DD') only entries up to that day count."""
     config = get_partner_config_dict()
     name_map = _partner_name_map(config)
-    rows = PartnerTransactionSerializer(PartnerTransaction.objects.active(), many=True).data
+    qs = PartnerTransaction.objects.active()
+    if up_to:
+        qs = qs.filter(tx_date__lte=str(up_to)[:10])
+    rows = PartnerTransactionSerializer(qs, many=True).data
     for row in rows:
         if not row.get("partnerName"):
             row["partnerName"] = name_map.get(row.get("partnerId"), row.get("partnerId") or "Partner")
@@ -117,6 +121,8 @@ def partner_dashboard():
 
 @transaction.atomic
 def create_partner_transaction(data):
+    from karigar.services.upad import sync_upad_ledger
+
     payload = dict(data)
     if not payload.get("partnerName"):
         pid = payload.get("partnerId") or "p1"
@@ -125,26 +131,76 @@ def create_partner_transaction(data):
     serializer.is_valid(raise_exception=True)
     tx = serializer.save()
     if tx.tx_type == "COMPANY_UPAD":
-        UpadEntry.objects.create(
+        mode = str((tx.extra or {}).get("paymentMode") or payload.get("paymentMode") or "Cash").strip() or "Cash"
+        upad = UpadEntry.objects.create(
             voucher_no=make_code("UPD"),
             entry_date=tx.tx_date,
             person_name=tx.partner_name or "Partner",
             person_type="PARTNER",
             upad_type="PARTNER_DRAWINGS",
             amount=tx.amount,
+            payment_mode=mode,
             purpose=tx.description or "Partner Upad",
             partner_transaction_id=str(tx.pk),
         )
+        sync_upad_ledger(upad)
     return PartnerTransactionSerializer(tx).data
 
 
 @transaction.atomic
-def transfer_to_company(transaction_id, reference=None):
+def sync_updated_partner_transaction(tx):
+    from karigar.services.upad import sync_upad_ledger
+
+    mode = str((tx.extra or {}).get("paymentMode") or "Cash").strip() or "Cash"
+    if tx.tx_type == "COMPANY_UPAD":
+        for upad in UpadEntry.objects.active().filter(partner_transaction_id=str(tx.pk)):
+            upad.entry_date = tx.tx_date
+            upad.person_name = tx.partner_name or upad.person_name
+            upad.amount = tx.amount
+            upad.payment_mode = mode
+            upad.purpose = tx.description or upad.purpose
+            upad.save(update_fields=["entry_date", "person_name", "amount", "payment_mode", "purpose", "updated_at"])
+            sync_upad_ledger(upad)
+    elif tx.status == "TRANSFERRED":
+        PartyLedgerEntry.objects.active().filter(
+            extra__partnerTransactionId=str(tx.pk),
+            category="PARTNER_COLLECTION_TRANSFER",
+        ).update(
+            party_name=tx.partner_name or "Partner",
+            amount=tx.amount,
+            payment_mode=mode,
+        )
+
+
+@transaction.atomic
+def delete_partner_transaction(pk):
+    from karigar.services.upad import remove_upad_ledger
+
+    tx = PartnerTransaction.objects.active().select_for_update().filter(pk=int(pk)).first() if str(pk).isdigit() else None
+    if not tx:
+        return False
+    tx.is_active = False
+    tx.save(update_fields=["is_active", "updated_at"])
+    for upad in UpadEntry.objects.active().filter(partner_transaction_id=str(tx.pk)):
+        upad.is_active = False
+        upad.save(update_fields=["is_active", "updated_at"])
+        remove_upad_ledger(upad)
+    PartyLedgerEntry.objects.active().filter(
+        extra__partnerTransactionId=str(tx.pk),
+        category="PARTNER_COLLECTION_TRANSFER",
+    ).update(is_active=False)
+    return True
+
+
+@transaction.atomic
+def transfer_to_company(transaction_id, reference=None, payment_mode=None, transfer_date=None):
     if not str(transaction_id).isdigit():
         return None
     tx = PartnerTransaction.objects.active().select_for_update().filter(pk=int(transaction_id)).first()
     if not tx or tx.status == "TRANSFERRED":
         return None
+    mode = str(payment_mode or (tx.extra or {}).get("paymentMode") or "Bank Transfer").strip() or "Bank Transfer"
+    entry_date = str(transfer_date or date.today().isoformat())[:10]
     tx.status = "TRANSFERRED"
     tx.transferred_at = timezone.now()
     tx.transfer_reference = str(reference or "")
@@ -152,12 +208,14 @@ def transfer_to_company(transaction_id, reference=None):
 
     PartyLedgerEntry.objects.create(
         voucher_no=make_code("PTR"),
-        entry_date=date.today().isoformat(),
+        entry_date=entry_date,
         party_type="PARTNER",
         party_name=tx.partner_name or "Partner",
         category="PARTNER_COLLECTION_TRANSFER",
         transaction_type="CREDIT",
         amount=tx.amount,
+        payment_mode=mode,
         description="Partner collection transferred to company",
+        extra={"partnerTransactionId": str(tx.pk)},
     )
     return PartnerTransactionSerializer(tx).data

@@ -27,7 +27,8 @@ class KarigarsCollectionView(ERPListCreateAPIView):
     def list(self, request, *args, **kwargs):
         parties = list(self.get_queryset())
         serializer = self.get_serializer(parties, many=True)
-        enriched = [{**row, **bal_fields(party)} for party, row in zip(parties, serializer.data)]
+        up_to = request.query_params.get("upTo") or None  # top-bar date: balances at the end of that day
+        enriched = [{**row, **bal_fields(party, up_to=up_to)} for party, row in zip(parties, serializer.data)]
         return Response({"success": True, "count": len(enriched), "data": enriched})
 
     def create(self, request, *args, **kwargs):

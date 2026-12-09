@@ -8,11 +8,12 @@ The arithmetic mirrors the desk's on-screen calculation
 (BillingInvoices.jsx `formTotals`) so the stored invoice matches what staff
 saw when they saved it:
 
-    gold    = round(net_weight * gold_rate)
-    diamond = round(carats * diamond_rate)
-    making  = making_charges, else round(net_weight * making_rate)
+    gold    = net_weight * gold_rate          (to the paisa)
+    diamond = carats * diamond_rate           (to the paisa)
+    making  = making_charges, else by makingType: per gram (net * making_rate),
+              per piece (pieces * makingValue) or % of metal (gold * makingValue / 100)
     taxable = sum(gold + diamond + making) + other charges
-    gst     = round(taxable * rate / 100)   (0 for a non-GST memo without GST)
+    gst     = taxable * rate / 100            (to the paisa; 0 for a non-GST memo without GST)
     total   = taxable + gst
 """
 from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
@@ -36,8 +37,13 @@ def dec(value, default="0"):
 
 
 def rupees(value):
-    """JavaScript Math.round for positive amounts: half rounds up."""
+    """Whole rupees, half up (JavaScript Math.round for positive amounts)."""
     return Decimal(value).quantize(Decimal("1"), rounding=ROUND_HALF_UP)
+
+
+def paise(value):
+    """Money to the paisa, half up: 0.265 ct x 6,500 = 1,722.50 (the screen's toPaise)."""
+    return Decimal(value).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
 
 
 def _has(item, key):
@@ -51,12 +57,17 @@ def item_total(item):
     if not any(_has(item, key) for key in COMPONENT_KEYS):
         return dec(item.get("totalAmount", item.get("amount")))
     net = dec(item.get("netWeightGrams"))
-    gold = rupees(net * dec(item.get("goldRatePerGram")))
-    diamond = rupees(dec(item.get("diamondCarats")) * dec(item.get("diamondRatePerCarat")))
+    gold = paise(net * dec(item.get("goldRatePerGram")))
+    diamond = paise(dec(item.get("diamondCarats")) * dec(item.get("diamondRatePerCarat")))
+    making_type = str(item.get("makingType") or "PER_GRAM").upper()
     if _has(item, "makingCharges"):
         making = dec(item.get("makingCharges"))
+    elif making_type == "PER_PIECE":
+        making = paise(max(Decimal("1"), dec(item.get("makingPieces"), "1")) * dec(item.get("makingValue")))
+    elif making_type == "PERCENT":
+        making = paise(gold * dec(item.get("makingValue")) / 100)
     else:
-        making = rupees(net * dec(item.get("makingRatePerGram")))
+        making = paise(net * dec(item.get("makingRatePerGram")))
     return gold + diamond + making
 
 
@@ -77,7 +88,7 @@ def gst_split(gst_amount, inter_state):
     gst_amount = Decimal(gst_amount)
     if inter_state:
         return Decimal("0"), Decimal("0"), gst_amount
-    cgst = rupees(gst_amount / 2)
+    cgst = paise(gst_amount / 2)
     return cgst, gst_amount - cgst, Decimal("0")
 
 
@@ -90,7 +101,7 @@ def compute_from_items(data, gst_rate, home_state_code=DEFAULT_HOME_STATE_CODE):
     taxable = items_subtotal + other
     zero_tax = is_zero_tax(data)
     rate = Decimal("0") if zero_tax else dec(gst_rate, str(DEFAULT_GST_RATE))
-    gst = Decimal("0") if zero_tax else rupees(taxable * rate / 100)
+    gst = Decimal("0") if zero_tax else paise(taxable * rate / 100)
     inter = is_inter_state(data, home_state_code) and not zero_tax
     cgst, sgst, igst = gst_split(gst, inter)
     return {

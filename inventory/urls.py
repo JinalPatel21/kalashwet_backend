@@ -1,10 +1,11 @@
 from django.urls import path
-from .views import (InventoryStockView, InventoryStockDetailView, InventoryStatusView, InventoryOverviewView,
+from .views import (InventoryStockView, InventoryStockDetailView, InventoryStatusView, InventoryAsOfView, InventoryOverviewView,
                     AvailableResourcesView, InventoryCountView, InventoryScanView, InventoryBulkScanView,
                     InventoryFinishView, ClearInventoryView, DiamondCertificateView, DiamondCertificateDetailView,
                     StoneAssortmentView, RefineScrapView)
 urlpatterns=[
  path("overview",InventoryOverviewView.as_view()),
+ path("as-of",InventoryAsOfView.as_view()),
  path("available-resources",AvailableResourcesView.as_view()),
  path("count-session",InventoryCountView.as_view()),
  path("count-session/<str:pk>/scan",InventoryScanView.as_view()),

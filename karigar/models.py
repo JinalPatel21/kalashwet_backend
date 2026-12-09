@@ -57,6 +57,8 @@ class PartyLedgerEntry(ActiveModel):
     diamond_pieces = models.IntegerField(default=0)
     payment_mode = models.CharField(max_length=60, blank=True, default="Cash")
     gold_purity = models.CharField(max_length=20, blank=True, default="")
+    # Metal of gold_weight_grams: GOLD or SILVER (core.metals). Older rows are gold.
+    metal = models.CharField(max_length=10, default="GOLD", db_index=True)
     job_card_number = models.CharField(max_length=80, blank=True, default="")
     design_number = models.CharField(max_length=80, blank=True, default="")
     order_id = models.CharField(max_length=80, blank=True, default="")

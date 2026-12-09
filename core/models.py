@@ -79,3 +79,21 @@ class DocumentSequence(TimeStampedModel):
 
     def __str__(self):
         return f"{self.key}: {self.last_value}"
+
+
+class ActivityLog(models.Model):
+    """Who changed what: one row per save / edit / delete sent to the ERP API.
+
+    Written by kalashwet_backend.middleware.ActivityLogMiddleware; passwords,
+    tokens and PINs are blanked out of the saved request body.
+    """
+    created_at = models.DateTimeField(auto_now_add=True, db_index=True)
+    user_name = models.CharField(max_length=150, blank=True, default="", db_index=True)
+    method = models.CharField(max_length=10)
+    path = models.CharField(max_length=300, db_index=True)
+    status_code = models.PositiveSmallIntegerField(default=0)
+    body = models.JSONField(default=dict, blank=True)
+    ip = models.CharField(max_length=64, blank=True, default="")
+
+    class Meta:
+        ordering = ["-id"]

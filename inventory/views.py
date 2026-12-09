@@ -106,6 +106,20 @@ class InventoryOverviewView(ERPAPIView):
         return self.respond(inventory_overview())
 
 
+class InventoryAsOfView(ERPAPIView):
+    """GET /v1/inventory/as-of?date=YYYY-MM-DD: stock as it stood at the end of a past day."""
+    erp_module = "inventory"
+    erp_permission_key = "INVENTORY"
+
+    def get(self, request):
+        from reports.services.as_of import inventory_as_of, parse_day
+
+        day = parse_day(request.query_params.get("date"))
+        if day is None:
+            return self.error("Choose a past date.", status=400)
+        return self.respond(inventory_as_of(day))
+
+
 class AvailableResourcesView(ERPAPIView):
     erp_module = "inventory"
     erp_permission_key = "INVENTORY"

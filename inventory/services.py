@@ -168,11 +168,19 @@ def inventory_overview():
     cost = float(agg_j["cost"] or 0)
     tag_value = float(agg_j["tag"] or 0)
 
-    bullion_rows = list(avail_b.values("weight_grams", "purity_percentage"))
+    # Gold bullion as before; silver bullion valued at the fine silver rate.
+    silver_fine_rate = float(rates.get("silver") or 0)
+    bullion_rows = list(avail_b.filter(metal="GOLD").values("weight_grams", "purity_percentage"))
     bullion_grams = sum(float(r["weight_grams"] or 0) for r in bullion_rows)
     bullion_value = sum(
         float(r["weight_grams"] or 0) * float(r["purity_percentage"] or 99.9) / 100 * gold_24k
         for r in bullion_rows
+    )
+    silver_rows = list(avail_b.filter(metal="SILVER").values("weight_grams", "purity_percentage"))
+    silver_grams = sum(float(r["weight_grams"] or 0) for r in silver_rows)
+    silver_value = sum(
+        float(r["weight_grams"] or 0) * float(r["purity_percentage"] or 99.9) / 100 * silver_fine_rate
+        for r in silver_rows
     )
 
     diamond_rows = list(avail_d.values("available_carats", "available_pieces", "rate_per_carat"))
@@ -205,14 +213,16 @@ def inventory_overview():
         "totalJewelleryDiamondCts": round(j_carats, 3),
         "scrapGoldPendingRefiningGrams": round(float(
             BullionStock.objects.active().filter(status=SCRAP_STATUS).aggregate(t=Sum("weight_grams"))["t"] or 0), 3),
-        "totalJewelleryCostValuation": round(cost),
-        "totalJewelleryTagValuation": round(tag_value),
+        "totalJewelleryCostValuation": round(cost, 2),
+        "totalJewelleryTagValuation": round(tag_value, 2),
         "totalBullionGrams": round(bullion_grams, 3),
-        "totalBullionValuation": round(bullion_value),
+        "totalBullionValuation": round(bullion_value, 2),
+        "totalSilverBullionGrams": round(silver_grams, 3),
+        "totalSilverBullionValuation": round(silver_value, 2),
         "totalLooseDiamondCarats": round(diamond_carats, 3),
         "totalLooseDiamondPieces": diamond_pieces,
-        "totalDiamondValuation": round(diamond_value),
-        "grandTotalVaultValuation": round(cost + bullion_value + diamond_value),
+        "totalDiamondValuation": round(diamond_value, 2),
+        "grandTotalVaultValuation": round(cost + bullion_value + silver_value + diamond_value, 2),
         "categoryBreakdown": breakdown,
     }
 
@@ -221,9 +231,12 @@ def available_resources():
     from karigar.models import PartyLedgerEntry
     bullion = BullionStock.objects.active().exclude(status__in=["EXHAUSTED", SCRAP_STATUS, REFINED_STATUS])
     diamonds = DiamondLot.objects.active().exclude(status="EXHAUSTED")
-    gold = float(bullion.aggregate(total=Sum("weight_grams"))["total"] or 0)
-    scrap = float(BullionStock.objects.active().filter(status=SCRAP_STATUS)
+    gold = float(bullion.filter(metal="GOLD").aggregate(total=Sum("weight_grams"))["total"] or 0)
+    silver = float(bullion.filter(metal="SILVER").aggregate(total=Sum("weight_grams"))["total"] or 0)
+    scrap = float(BullionStock.objects.active().filter(status=SCRAP_STATUS, metal="GOLD")
                   .aggregate(total=Sum("weight_grams"))["total"] or 0)
+    silver_scrap = float(BullionStock.objects.active().filter(status=SCRAP_STATUS, metal="SILVER")
+                         .aggregate(total=Sum("weight_grams"))["total"] or 0)
     d_agg = diamonds.aggregate(cts=Sum("available_carats"), pcs=Sum("available_pieces"))
     carats = float(d_agg["cts"] or 0)
     pieces = int(d_agg["pcs"] or 0)
@@ -236,6 +249,7 @@ def available_resources():
             "id": str(b.pk),
             "batchNumber": b.batch_number,
             "metalType": b.metal_type,
+            "metal": b.metal or "GOLD",
             "purityPercentage": float(b.purity_percentage or 0),
             "weightGrams": round(float(b.weight_grams or 0), 3),
             "fineWeightGrams": round(float(b.fine_weight_grams or 0), 3),
@@ -248,6 +262,8 @@ def available_resources():
     return {
         "goldGrams": round(gold, 3),
         "scrapGoldGrams": round(scrap, 3),
+        "silverGrams": round(silver, 3),
+        "scrapSilverGrams": round(silver_scrap, 3),
         "diamondCarats": round(carats, 3),
         "diamondPieces": pieces,
         "cashInDrawer": round(max(0.0, credits - debits), 2),
@@ -380,8 +396,11 @@ class StockRuleError(ValueError):
     """A stock request that breaks a rule; the message is shown to staff."""
 
 
-def issue_bullion(grams, reference_number="", note="", movement_type="FACTORY_ISSUE", batch_id=None):
+def issue_bullion(grams, reference_number="", note="", movement_type="FACTORY_ISSUE", batch_id=None, metal="GOLD"):
     """Deduct `grams` of bullion (from a chosen batch or FIFO oldest first) and log movements.
+
+    metal: GOLD or SILVER - only bars of that metal are used, so a silver
+    order never takes gold from the vault (or the other way round).
 
     Must run inside a transaction. Fine weight is reduced in proportion to
     each lot's purity rather than gram-for-gram, so 22K bullion keeps a
@@ -403,6 +422,9 @@ def issue_bullion(grams, reference_number="", note="", movement_type="FACTORY_IS
         lot = BullionStock.objects.active().select_for_update().filter(q).first()
         if lot is None:
             raise StockRuleError("Selected gold bullion batch was not found in the vault.")
+        if (lot.metal or "GOLD") != metal:
+            raise StockRuleError(f"Batch {lot.batch_number} is {(lot.metal or 'GOLD').lower()}, "
+                                 f"but this work needs {metal.lower()}.")
         if lot.status in NOT_USABLE_BULLION:
             raise StockRuleError(f"Batch {lot.batch_number} ({lot.status}) is not usable vault stock.")
         if grams > lot.weight_grams:
@@ -413,12 +435,13 @@ def issue_bullion(grams, reference_number="", note="", movement_type="FACTORY_IS
     else:
         lots = list(
             BullionStock.objects.active().select_for_update()
-            .exclude(status__in=["EXHAUSTED", "SOLD", SCRAP_STATUS, REFINED_STATUS]).filter(weight_grams__gt=0)
+            .exclude(status__in=["EXHAUSTED", "SOLD", SCRAP_STATUS, REFINED_STATUS]).filter(weight_grams__gt=0, metal=metal)
             .order_by("created_at", "pk")
         )
         available = sum((lot.weight_grams for lot in lots), Decimal("0"))
         if grams > available:
-            raise InsufficientStock(f"Insufficient bullion stock: {grams:.3f} g requested, {available:.3f} g available.")
+            raise InsufficientStock(f"Insufficient {metal.lower()} bullion stock: {grams:.3f} g requested, "
+                                    f"{available:.3f} g available.")
 
     remaining = grams
     movements = []
@@ -491,7 +514,7 @@ def issued_gold_profile(reference_number):
 
 
 def receive_bullion(grams, *, scrap, source, reference_number="", note="", purity_percentage=None, rate_per_gram=None,
-                    fallback_purity=None):
+                    fallback_purity=None, metal=None):
     """Put gold handed back by a karigar into the vault as a new batch.
 
     Unused gold becomes a usable batch at the purity it was issued at. Scrap
@@ -517,9 +540,15 @@ def receive_bullion(grams, *, scrap, source, reference_number="", note="", purit
     else:
         rate = issued_cost
     movement_type = "SCRAP_RETURN" if scrap else "KARIGAR_RETURN"
+    # Same metal as what was issued under this reference (silver comes back as silver).
+    if metal is None:
+        issued = _issued_bullion(reference_number)
+        metal = (issued[0][0].metal or "GOLD") if issued else "GOLD"
+    word = "silver" if metal == "SILVER" else "gold"
     batch = BullionStock.objects.create(
         batch_number=make_code("SCRAP" if scrap else "RET"),
-        metal_type=f"Scrap gold ({purity}%) - pending refining" if scrap else f"Returned gold ({purity}%)",
+        metal=metal,
+        metal_type=f"Scrap {word} ({purity}%) - pending refining" if scrap else f"Returned {word} ({purity}%)",
         purity_percentage=purity,
         weight_grams=grams,
         fine_weight_grams=(grams * purity / 100).quantize(GRAM),
@@ -563,7 +592,8 @@ def refine_scrap(batch_id, refined_grams, refined_purity, note=""):
     rate = (_dec(scrap.total_purchase_cost) / refined_grams).quantize(_D("0.01")) if refined_grams else _D("0")
     refined = BullionStock.objects.create(
         batch_number=make_code("REF"),
-        metal_type=f"Refined gold ({refined_purity}%)",
+        metal=scrap.metal or "GOLD",
+        metal_type=f"Refined {'silver' if scrap.metal == 'SILVER' else 'gold'} ({refined_purity}%)",
         purity_percentage=refined_purity,
         weight_grams=refined_grams,
         fine_weight_grams=refined_fine,
@@ -609,6 +639,13 @@ def resolve_purity_percentage(label, default=None):
     exact = purity_for_karat(raw)
     if exact:
         return Decimal(exact)
+    # A silver purity from the masters ('925' = 92.5%)
+    from core.metals import SILVER, metal_of_purity, purity_factor
+
+    if metal_of_purity(raw) == SILVER:
+        factor = purity_factor(raw)
+        if factor > 0:
+            return (Decimal(str(factor)) * 100).quantize(_D("0.01"))
     upper = raw.upper().replace(" ", "")
     m_karat = re.search(r"(\d+(?:\.\d+)?)\s*(?:K|KT|KARAT)", upper)
     if m_karat:

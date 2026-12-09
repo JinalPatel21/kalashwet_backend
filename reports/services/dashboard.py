@@ -349,14 +349,17 @@ def _enrich_jewellery_row(row):
     }
 
 
-def _enrich_bullion_row(row, default_gold_24k):
+def _enrich_bullion_row(row, default_gold_24k, default_silver_rate=0):
     wt = float(row.get("weightGrams") or 0)
-    rate = float(row.get("ratePerGram") or default_gold_24k or 0)
+    is_silver = (row.get("metal") or "GOLD") == "SILVER"
+    purity = float(row.get("purityPercentage") or 99.9)
+    fallback_rate = (float(default_silver_rate or 0) * purity / 100.0) if is_silver else float(default_gold_24k or 0)
+    rate = float(row.get("ratePerGram") or fallback_rate or 0)
     return {
         **row,
         "ratePerGram": rate,
         "supplier": row.get("supplierName") or "Bullion Supplier",
-        "estimatedValue": round(wt * rate),
+        "estimatedValue": round(wt * rate, 2),
     }
 
 
@@ -366,7 +369,7 @@ def _enrich_diamond_row(row):
     return {
         **row,
         "diamondType": row.get("classification") or "Lab-Grown CVD",
-        "totalLotValue": round(cts * rate),
+        "totalLotValue": round(cts * rate, 2),
     }
 
 
@@ -383,20 +386,61 @@ def _view_date(value):
 def build_dashboard_summary(on_date=None):
     """Dashboard for one day (default today). Day figures - cash in/out,
     orders due, gold issued/returned, daybook entries - follow the chosen
-    day; stock, receivables and balances are always current."""
+    day. For a past day, stock, receivables and karigar gold are rebuilt as
+    they stood at the end of that day (reports/services/as_of.py)."""
+    from reports.services import as_of
+
     rates = get_rates_dict()
     today_dt = _view_date(on_date)
     today_str = today_dt.isoformat()
     today_formatted = today_dt.strftime("%A, %B ") + str(today_dt.day) + today_dt.strftime(", %Y")
+    past_day = as_of.parse_day(today_str)
 
     orders = [o for o in ManufacturingOrder.objects.active() if o.status != "CANCELLED"]
+    if past_day:
+        # Orders booked up to that day, each at the stage it was in at the end of that day.
+        orders = [o for o in orders if as_of.booked_on(o) <= past_day]
+        bill_days = {}
+        for inv in TaxInvoice.objects.active().exclude(order_id=None):
+            day = as_of._day_of(inv.invoice_date)
+            if day and (inv.order_id not in bill_days or day < bill_days[inv.order_id]):
+                bill_days[inv.order_id] = day
+        for o in orders:
+            o.status = as_of.order_status_as_of(o, past_day, bill_days.get(o.pk))
     job_cards = list(JobCard.objects.active())
     invoices = list(TaxInvoice.objects.active())
-    expenses = list(Expense.objects.active())
+    # Past day: that day's expenses only.
+    expenses = list(Expense.objects.active().filter(expense_date=today_dt) if past_day
+                    else Expense.objects.active().filter(expense_date__lte=today_dt))
     loans = list(BusinessLoan.objects.active())
-    jewellery = [j for j in JewelleryStock.objects.active() if j.status in ("IN_STOCK", "ON_DISPLAY")]
-    bullion = [b for b in BullionStock.objects.active() if b.status == "IN_STOCK" and float(b.weight_grams or 0) > 0]
-    diamonds = [d for d in DiamondLot.objects.active() if d.status != "EXHAUSTED" and float(d.available_carats or 0) > 0]
+    if past_day:
+        jewellery = as_of.jewellery_as_of(past_day)
+        in_stock_pks = {j.pk for j in jewellery}
+        by_id, by_tag, by_number = as_of._sold_dates()
+        sold_jewellery = []
+        for piece in JewelleryStock.objects.active():
+            if piece.pk in in_stock_pks or piece.status not in ("SOLD", "DELIVERED"):
+                continue
+            extra = piece.extra or {}
+            sold_dt = (by_number.get(str(extra.get("invoiceNumber") or "")) or as_of._day_of(extra.get("soldAt"))
+                       or by_id.get(piece.pk) or by_tag.get(str(piece.tag_number or "").upper())
+                       or as_of._local_day(piece.updated_at))
+            if sold_dt and sold_dt <= past_day:
+                sold_jewellery.append(piece)
+        bullion_qty = as_of.bullion_as_of(past_day)
+        diamond_qty = as_of.diamonds_as_of(past_day)
+        # Same objects with that day's grams / carats, so the code below reads them as usual.
+        for bar, grams in bullion_qty:
+            bar.weight_grams = grams
+        for lot, carats in diamond_qty:
+            lot.available_carats = carats
+        bullion = [bar for bar, _ in bullion_qty]
+        diamonds = [lot for lot, _ in diamond_qty]
+    else:
+        jewellery = [j for j in JewelleryStock.objects.active() if j.status in ("IN_STOCK", "ON_DISPLAY")]
+        sold_jewellery = [j for j in JewelleryStock.objects.active() if j.status in ("SOLD", "DELIVERED")]
+        bullion = [b for b in BullionStock.objects.active() if b.status == "IN_STOCK" and float(b.weight_grams or 0) > 0]
+        diamonds = [d for d in DiamondLot.objects.active() if d.status != "EXHAUSTED" and float(d.available_carats or 0) > 0]
     parties = list(PartyAccount.objects.active())
     ledgers = list(PartyLedgerEntry.objects.active())
 
@@ -411,25 +455,37 @@ def build_dashboard_summary(on_date=None):
     # Order pipeline stage breakdown
     in_prod_statuses = {"BOOKED", "ORDER_BOOKED", "IN_FACTORY_PRODUCTION", "IN_PRODUCTION", "FACTORY_RECEIVED", "QC_PENDING"}
     ready_statuses = {"IN_STOCK", "READY_FOR_DELIVERY", "READY"}
+    completed_statuses = {"DELIVERED", "COMPLETED_INVOICED", "SHIPPED"}
     in_production_count = sum(1 for o in orders if o.status in in_prod_statuses)
     ready_count = sum(1 for o in orders if o.status in ready_statuses)
+    completed_count = sum(1 for o in orders if o.status in completed_statuses)
+    completed_today_count = sum(
+        1 for o in orders
+        if o.status in completed_statuses and (
+            str(
+                (o.workflow or {}).get("deliveryData", {}).get("deliveryDate")
+                or (o.workflow or {}).get("invoicedAt")
+                or (o.workflow or {}).get("deliveredAt")
+                or o.updated_at.date().isoformat()
+            )[:10] == today_str
+        )
+    )
     due_today_count = sum(
         1 for o in orders
         if (str((o.metadata or {}).get("deliveryDate") or o.order_date or "")[:10] == today_str)
-        and o.status not in {"DELIVERED", "COMPLETED_INVOICED", "SHIPPED"}
+        and o.status not in completed_statuses
     )
 
-    # Karigar gold custody & today's workshop movement
+    # Karigar gold & silver custody + today's workshop movement
     karigar_parties = [p for p in parties if "KARIGAR" in (p.party_type or "").upper()]
-    total_gold_with_karigars = round(
-        sum(abs(balance_for_party(p)["gold"]) for p in karigar_parties if balance_for_party(p)["gold"] != 0),
-        3,
-    )
+    karigar_balances = [balance_for_party(p) for p in karigar_parties]
+    total_gold_with_karigars = round(sum(abs(b["gold"]) for b in karigar_balances if b["gold"] != 0), 3)
+    total_silver_with_karigars = round(sum(abs(b.get("silver", 0)) for b in karigar_balances if b.get("silver")), 3)
     gold_issued_today = round(
         sum(
             float(row.gold_weight_grams or 0)
             for row in ledgers
-            if str(row.entry_date or "")[:10] == today_str and row.category == "GOLD_ISSUE"
+            if str(row.entry_date or "")[:10] == today_str and row.category == "GOLD_ISSUE" and (row.metal or "GOLD") == "GOLD"
         ),
         3,
     )
@@ -438,7 +494,24 @@ def build_dashboard_summary(on_date=None):
             float(row.finished_weight_grams or 0) + float(row.scrap_weight_grams or 0)
             + float((row.extra or {}).get("unusedGoldGrams") or 0)
             for row in ledgers
-            if str(row.entry_date or "")[:10] == today_str and row.category == "GOLD_RETURN"
+            if str(row.entry_date or "")[:10] == today_str and row.category == "GOLD_RETURN" and (row.metal or "GOLD") == "GOLD"
+        ),
+        3,
+    )
+    silver_issued_today = round(
+        sum(
+            float(row.gold_weight_grams or 0)
+            for row in ledgers
+            if str(row.entry_date or "")[:10] == today_str and row.category == "GOLD_ISSUE" and (row.metal or "") == "SILVER"
+        ),
+        3,
+    )
+    silver_returned_today = round(
+        sum(
+            float(row.finished_weight_grams or 0) + float(row.scrap_weight_grams or 0)
+            + float((row.extra or {}).get("unusedGoldGrams") or 0)
+            for row in ledgers
+            if str(row.entry_date or "")[:10] == today_str and row.category == "GOLD_RETURN" and (row.metal or "") == "SILVER"
         ),
         3,
     )
@@ -446,14 +519,22 @@ def build_dashboard_summary(on_date=None):
     from billing.lifecycle import amount_due
 
     # Customer receivables across orders + standalone unpaid/partial invoices
-    linked_order_ids = {inv.order_id for inv in invoices if inv.order_id}
-    order_receivables = sum(max(0.0, float(o.balance_due or 0)) for o in orders)
-    standalone_inv_receivables = sum(
-        float(amount_due(inv))
-        for inv in invoices
-        if inv.order_id not in linked_order_ids
-    )
+    # A billed order is owed through its bill (payments, returns and
+    # cancellations are recorded on the bill, not the order), so count the
+    # bill; only orders not billed yet count their own balance.
+    from billing.lifecycle import is_cancelled
+
+    billed_order_ids = set(TaxInvoice.objects.exclude(order_id=None).values_list("order_id", flat=True))
+    order_receivables = sum(max(0.0, float(o.balance_due or 0)) for o in orders if o.pk not in billed_order_ids)
+    standalone_inv_receivables = sum(float(amount_due(inv)) for inv in invoices if not is_cancelled(inv))
     total_customer_receivables = round(order_receivables + standalone_inv_receivables, 2)
+    if past_day:
+        total_customer_receivables = round(float(as_of.receivables_as_of(past_day)["total"]), 2)
+        total_gold_with_karigars, _ = as_of.karigar_gold_as_of(past_day)
+        total_silver_with_karigars = round(
+            sum(abs(balance_for_party(p, up_to=today_str).get("silver", 0)) for p in karigar_parties),
+            3,
+        )
 
     # Stock valuations & aggregates
     total_jewellery_net_wt = round(sum(float(j.net_weight_grams or 0) for j in jewellery), 3)
@@ -462,11 +543,26 @@ def build_dashboard_summary(on_date=None):
         sum(float(j.selling_price or j.cost_price or 0) for j in jewellery),
         2,
     )
+    sold_jewellery_net_wt = round(sum(float(j.net_weight_grams or 0) for j in sold_jewellery), 3)
+    sold_jewellery_val = round(
+        sum(float(j.selling_price or j.cost_price or 0) for j in sold_jewellery),
+        2,
+    )
 
     gold_24k = float(rates.get("gold24k") or 0)
-    total_bullion_grams = round(sum(float(b.weight_grams or 0) for b in bullion), 3)
+    # Gold bullion as before; silver bullion has its own totals.
+    silver_bars = [b for b in bullion if (b.metal or "GOLD") == "SILVER"]
+    gold_bars = [b for b in bullion if (b.metal or "GOLD") != "SILVER"]
+    total_bullion_grams = round(sum(float(b.weight_grams or 0) for b in gold_bars), 3)
     total_bullion_val = round(
-        sum(float(b.weight_grams or 0) * (float(b.rate_per_gram or 0) or gold_24k) for b in bullion),
+        sum(float(b.weight_grams or 0) * (float(b.rate_per_gram or 0) or gold_24k) for b in gold_bars),
+        2,
+    )
+    silver_fine = float(rates.get("silver") or 0)
+    total_silver_grams = round(sum(float(b.weight_grams or 0) for b in silver_bars), 3)
+    total_silver_val = round(
+        sum(float(b.weight_grams or 0) * (float(b.rate_per_gram or 0)
+                                          or silver_fine * float(b.purity_percentage or 99.9) / 100) for b in silver_bars),
         2,
     )
 
@@ -476,10 +572,10 @@ def build_dashboard_summary(on_date=None):
         sum(float(d.available_carats or 0) * float(d.rate_per_carat or 0) for d in diamonds),
         2,
     )
-    grand_total_stock_val = round(total_jewellery_val + total_bullion_val + total_diamond_val, 2)
+    grand_total_stock_val = round(total_jewellery_val + total_bullion_val + total_silver_val + total_diamond_val, 2)
 
     # Partner standing
-    partner_info = partner_dashboard().get("summary") or {}
+    partner_info = partner_dashboard(up_to=today_str if past_day else None).get("summary") or {}
     p1_collected = float((partner_info.get("partner1") or {}).get("heldInPersonalAccount") or 0)
     p2_collected = float((partner_info.get("partner2") or {}).get("heldInPersonalAccount") or 0)
 
@@ -496,8 +592,23 @@ def build_dashboard_summary(on_date=None):
         for row in (rozmel.get("combinedFeed") or [])[:15]
     ]
 
+    # Orders booked and bills made on the chosen day (today, or the picked day)
+    from billing.lifecycle import credit_note_taxable
+
+    day_orders = [o for o in orders if as_of.booked_on(o) == today_dt]
+    day_bills = [inv for inv in invoices if str(inv.invoice_date or "")[:10] == today_str and not is_cancelled(inv)]
+    day_summary = {
+        "ordersBooked": len(day_orders),
+        "ordersValue": round(sum(float(o.total_amount or 0) for o in day_orders), 2),
+        "bills": len(day_bills),
+        "billsTotal": round(sum(float(inv.total_amount or 0) for inv in day_bills), 2),
+        # Sales before GST, less returns (same as the Profit & Loss revenue)
+        "revenue": round(sum(float(inv.taxable_amount or inv.total_amount or 0) - float(credit_note_taxable(inv))
+                             for inv in day_bills), 2),
+    }
+
     recent_orders = []
-    for o in orders[:8]:
+    for o in (day_orders if past_day else orders)[:8]:
         payload = order_payload(o)
         if not isinstance(payload.get("financials"), dict):
             payload["financials"] = {"totalAmount": float(o.total_amount or 0), "advancePaid": float(o.paid_amount or 0)}
@@ -505,7 +616,10 @@ def build_dashboard_summary(on_date=None):
 
     recent_diamonds = [_enrich_diamond_row(r) for r in DiamondLotSerializer(diamonds[:10], many=True).data]
     recent_jewellery = [_enrich_jewellery_row(r) for r in JewelleryStockSerializer(jewellery[:10], many=True).data]
-    recent_bullion = [_enrich_bullion_row(r, gold_24k) for r in BullionStockSerializer(bullion[:10], many=True).data]
+    recent_sold_jewellery = [_enrich_jewellery_row(r) for r in JewelleryStockSerializer(sold_jewellery[:15], many=True).data]
+    recent_bullion = [_enrich_bullion_row(r, gold_24k, silver_fine) for r in BullionStockSerializer(bullion[:10], many=True).data]
+    recent_gold_bullion = [_enrich_bullion_row(r, gold_24k, silver_fine) for r in BullionStockSerializer(gold_bars[:10], many=True).data]
+    recent_silver_bullion = [_enrich_bullion_row(r, gold_24k, silver_fine) for r in BullionStockSerializer(silver_bars[:10], many=True).data]
 
     active_job_cards = [jc for jc in job_cards if jc.status not in ("DELIVERED", "COMPLETED", "CANCELLED")]
     designs_count = Design.objects.active().count()
@@ -525,21 +639,28 @@ def build_dashboard_summary(on_date=None):
                 "inProductionCount": in_production_count,
                 "readyForDeliveryCount": ready_count,
                 "dueTodayCount": due_today_count,
+                "completedCount": completed_count,
+                "completedTodayCount": completed_today_count,
             },
             "workshop": {
                 "goldIssuedGrams": gold_issued_today,
                 "goldReturnedGrams": gold_returned_today,
+                "silverIssuedGrams": silver_issued_today,
+                "silverReturnedGrams": silver_returned_today,
             },
             "partners": {
                 "partner1Collected": p1_collected,
                 "partner2Collected": p2_collected,
             },
             "transactions": today_transactions,
+            "sales": day_summary,
         },
-        "totalOrders": len(orders),
+        # Past day: orders booked on that day only.
+        "totalOrders": len(day_orders) if past_day else len(orders),
         "activeJobs": len(active_job_cards),
         "totalKarigars": len(karigar_parties),
         "totalGoldWithKarigarsGrams": total_gold_with_karigars,
+        "totalSilverWithKarigarsGrams": total_silver_with_karigars,
         "totalCustomerReceivables": total_customer_receivables,
         "totalDesigns": designs_count,
         "recentOrders": recent_orders,
@@ -548,18 +669,27 @@ def build_dashboard_summary(on_date=None):
             "totalJewelleryNetWt": total_jewellery_net_wt,
             "totalJewelleryDiamondCts": total_jewellery_dia_cts,
             "totalJewelleryValuation": total_jewellery_val,
+            "soldJewelleryCount": len(sold_jewellery),
+            "soldJewelleryNetWt": sold_jewellery_net_wt,
+            "soldJewelleryValuation": sold_jewellery_val,
             "totalBullionGrams": total_bullion_grams,
             "totalBullionValuation": total_bullion_val,
+            "totalSilverGrams": total_silver_grams,
+            "totalSilverValuation": total_silver_val,
             "totalDiamondCarats": total_diamond_carats,
             "totalDiamondPieces": total_diamond_pieces,
             "totalDiamondValuation": total_diamond_val,
             "grandTotalStockValuation": grand_total_stock_val,
             "recentDiamonds": recent_diamonds,
             "recentJewellery": recent_jewellery,
+            "recentSoldJewellery": recent_sold_jewellery,
             "recentBullion": recent_bullion,
+            "recentGoldBullion": recent_gold_bullion,
+            "recentSilverBullion": recent_silver_bullion,
         },
         "rates": rates,
-        "profitLoss": build_profit_loss(),
+        # Past day: profit of that day only.
+        "profitLoss": build_profit_loss({"startDate": today_str, "endDate": today_str}) if past_day else build_profit_loss(),
         "loanOutstanding": round(sum(float(l.outstanding_principal) for l in loans if l.status == "ACTIVE"), 2),
         "totalExpenses": round(sum(float(e.amount) for e in expenses if e.category != LOAN_PRINCIPAL_CATEGORY), 2),
     }

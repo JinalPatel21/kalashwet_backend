@@ -115,7 +115,8 @@ class InvoiceCancelView(ERPAPIView):
 class CustomerDuesView(ERPAPIView):
     """GET /v1/billing/dues: money due per customer.
     POST /v1/billing/dues/remind {key, channel} or {keys: [...]}: payment reminder(s).
-    POST /v1/billing/dues/follow-up {key, promiseDate, note}: promised date / note."""
+    POST /v1/billing/dues/follow-up {key, promiseDate, note}: promised date / note.
+    POST /v1/billing/dues/collect {invoiceId, amount, paymentMode, reference}: money received on a due bill."""
     erp_module = "billing"
     erp_permission_key = "BILLING"
     action = None
@@ -126,8 +127,16 @@ class CustomerDuesView(ERPAPIView):
         return self.respond(customer_dues(request.query_params))
 
     def post(self, request):
-        from billing.dues import save_follow_up, send_reminder, send_reminders
+        from billing.dues import cheque_bounced, collect_payment, save_follow_up, send_reminder, send_reminders
 
+        if self.action == "cheque-bounce":
+            result = cheque_bounced(request.data)
+            return self.respond(result, f"Cheque of Rs.{result['bounced']:,.2f} marked bounced on {result['invoiceNumber']}. "
+                                        f"Rs.{result['due']:,.2f} is due again.")
+        if self.action == "collect":
+            result = collect_payment(request.data)
+            left = f"Rs.{result['due']:,.2f} still due." if result["due"] > 0.5 else "Bill fully paid."
+            return self.respond(result, f"Rs.{result['received']:,.2f} received on {result['invoiceNumber']}. {left}")
         if self.action == "follow-up":
             return self.respond(save_follow_up(request.data), "Follow-up saved.")
         if request.data.get("keys"):
@@ -229,6 +238,9 @@ class StorefrontToInvoiceView(ERPAPIView):
             return self.respond(TaxInvoiceSerializer(existing).data, f"Invoice {existing.invoice_number} already exists.")
 
         addr = order.shipping_address or {}
+        from core.services.settings import tax_value
+
+        hsn_code = tax_value("hsnCode")
         inv_items = [
             {
                 "description": it.get("name") or "Jewellery Item",
@@ -236,7 +248,7 @@ class StorefrontToInvoiceView(ERPAPIView):
                 "metalColor": it.get("metal") or "Yellow Gold",
                 "size": it.get("size") or "",
                 "totalAmount": float(it.get("unit_price") or 0) * int(it.get("quantity") or 1),
-                "hsnCode": "7113",
+                "hsnCode": hsn_code,
             }
             for it in (order.items or [])
         ]

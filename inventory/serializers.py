@@ -66,6 +66,7 @@ class JewelleryStockSerializer(_ExtraMixin, serializers.ModelSerializer):
 class BullionStockSerializer(_ExtraMixin, serializers.ModelSerializer):
     batchNumber = serializers.CharField(source="batch_number", required=False, allow_blank=True)
     metalType = serializers.CharField(source="metal_type", required=False, allow_blank=True)
+    metal = serializers.CharField(required=False, allow_blank=True)  # GOLD / SILVER
     purityPercentage = serializers.DecimalField(source="purity_percentage", max_digits=6, decimal_places=2, required=False)
     weightGrams = serializers.DecimalField(source="weight_grams", max_digits=10, decimal_places=3, required=False)
     fineWeightGrams = serializers.DecimalField(source="fine_weight_grams", max_digits=10, decimal_places=3, required=False)
@@ -80,7 +81,7 @@ class BullionStockSerializer(_ExtraMixin, serializers.ModelSerializer):
     class Meta:
         model = BullionStock
         fields = [
-            "id", "batchNumber", "barcode", "metalType", "purityPercentage",
+            "id", "batchNumber", "barcode", "metalType", "metal", "purityPercentage",
             "weightGrams", "fineWeightGrams", "ratePerGram", "totalPurchaseCost",
             "entryType", "supplierName", "voucherNumber", "location",
             "status", "pendingTransferId", "createdAt",
@@ -94,6 +95,22 @@ class BullionStockSerializer(_ExtraMixin, serializers.ModelSerializer):
         validated = super().to_internal_value(clean)
         if extra:
             validated["extra"] = extra
+        # Gold or silver: as sent, else read from the type ("999 Silver Bar"), else gold.
+        from core.metals import GOLD, norm_metal
+
+        if "metal" in validated or "metal_type" in validated:
+            sent = validated.get("metal")
+            type_text = str(validated.get("metal_type") or "")
+            validated["metal"] = norm_metal(sent, default=norm_metal("SILVER" if "SILVER" in type_text.upper() else "", default=GOLD))
+        # Market rate sent with the bar: keep market value and discount with it.
+        if extra.get("marketRatePerGram") not in (None, ""):
+            from core.metals import market_discount_extra
+
+            weight = validated.get("weight_grams", getattr(self.instance, "weight_grams", 0))
+            rate = validated.get("rate_per_gram", getattr(self.instance, "rate_per_gram", 0))
+            info = market_discount_extra(weight, rate, extra.get("marketRatePerGram"))
+            if info:
+                validated["extra"] = {**(getattr(self.instance, "extra", None) or {}), **extra, **info}
         return validated
 
     def create(self, validated_data):
@@ -112,6 +129,11 @@ class BullionStockSerializer(_ExtraMixin, serializers.ModelSerializer):
         merged = self._merge_extra(instance, data)
         if not merged.get("supplier") and merged.get("supplierName"):
             merged["supplier"] = merged["supplierName"]
+        # GST HSN code of the bar, from Settings > Company & Tax.
+        if not merged.get("hsnCode"):
+            from core.services.settings import tax_value
+            merged["hsnCode"] = str(tax_value("hsnSilverBullion" if str(instance.metal or "").upper() == "SILVER" else "hsnGoldBullion",
+                                              self.context.get("settings_data")))
         return merged
 
 

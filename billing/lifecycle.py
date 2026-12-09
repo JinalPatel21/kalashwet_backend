@@ -216,17 +216,80 @@ def cancel_invoice(invoice, payload):
     refund = cash_received(invoice)
     record = pay_back(invoice, refund, payload.get("refundMode") or posting.payment_mode(invoice), when,
                       "BILL_CANCEL_REFUND", f"Refund for cancelled bill ({reason})")
+
+    # Restore CRM credits that were consumed when this bill was generated.
+    restored = {}
+    wallet_used = _money(meta.get("walletApplied"))
+    crm_customer = _crm_customer(invoice)
+    if crm_customer is not None:
+        from crm.models import LoyaltyTransaction
+        changed_cust = False
+        if wallet_used > 0:
+            crm_customer.wallet_balance = _money(crm_customer.wallet_balance) + wallet_used
+            LoyaltyTransaction.objects.create(
+                customer=crm_customer, tx_type="WALLET_CREDIT", points_delta=0, amount_delta=wallet_used,
+                tx_date=when, reference=invoice.invoice_number,
+                notes=f"Restored from cancelled bill {invoice.invoice_number}",
+            )
+            restored["Wallet balance"] = float(wallet_used)
+            changed_cust = True
+        earned_row = LoyaltyTransaction.objects.filter(
+            customer=crm_customer, tx_type="EARN", reference=invoice.invoice_number,
+        ).first()
+        if earned_row and earned_row.points_delta > 0 and crm_customer.loyalty_points >= earned_row.points_delta:
+            crm_customer.loyalty_points -= earned_row.points_delta
+            LoyaltyTransaction.objects.create(
+                customer=crm_customer, tx_type="REDEEM", points_delta=-earned_row.points_delta,
+                amount_delta=Decimal("0.00"), tx_date=when, reference=invoice.invoice_number,
+                notes=f"Points reversed on cancelled bill {invoice.invoice_number}",
+            )
+            changed_cust = True
+        if changed_cust:
+            crm_customer.save(update_fields=["wallet_balance", "loyalty_points", "updated_at"])
+
+    scheme_id = str(meta.get("schemeEnrollmentId") or "")
+    if scheme_id.isdigit():
+        from crm.models import SchemeEnrollment
+        enrollment = SchemeEnrollment.objects.active().select_related("plan").filter(pk=int(scheme_id)).first()
+        if enrollment and enrollment.redeemed_invoice_id == invoice.invoice_number:
+            matured = enrollment.plan and enrollment.paid_months >= enrollment.plan.duration_months
+            enrollment.status = "MATURED" if matured else "ACTIVE"
+            enrollment.redeemed_invoice_id = ""
+            enrollment.save(update_fields=["status", "redeemed_invoice_id", "updated_at"])
+            restored["Saving scheme"] = float(_money(meta.get("schemeCreditApplied")))
+
+    rb_id = str(meta.get("rateBookingId") or "")
+    if rb_id.isdigit():
+        from crm.models import CustomerRateBooking
+        booking = CustomerRateBooking.objects.active().filter(pk=int(rb_id)).first()
+        if booking and booking.settled_invoice_id == invoice.invoice_number:
+            booking.status = "ACTIVE"
+            booking.settled_invoice_id = ""
+            booking.save(update_fields=["status", "settled_invoice_id", "updated_at"])
+            restored["Gold rate booking"] = float(_money(meta.get("rateBookingAdvanceApplied")))
+
+    og_id = str(meta.get("oldGoldVoucherId") or "")
+    if og_id.isdigit():
+        from accounting.models import OldGoldVoucher
+        og = OldGoldVoucher.objects.active().filter(pk=int(og_id)).first()
+        if og and og.related_order_number == invoice.invoice_number and og.settlement_type == "INVOICE_ADJUSTED":
+            og.settlement_type = "ORDER_ADJUSTMENT"
+            og.related_order_number = ""
+            og.save(update_fields=["settlement_type", "related_order_number", "updated_at"])
+            restored["Old gold voucher"] = float(_money(meta.get("oldGoldApplied")))
+
     not_cash = {
         "Order advance (stays on the order)": posting.order_advance_carried(invoice),
-        "Old gold": meta.get("oldGoldApplied"),
-        "Saving scheme": meta.get("schemeCreditApplied"),
-        "Gold rate booking advance": meta.get("rateBookingAdvanceApplied"),
-        "Wallet used": meta.get("walletApplied"),
+        **({"Old gold": meta.get("oldGoldApplied")} if "Old gold voucher" not in restored else {}),
+        **({"Saving scheme": meta.get("schemeCreditApplied")} if "Saving scheme" not in restored else {}),
+        **({"Gold rate booking advance": meta.get("rateBookingAdvanceApplied")} if "Gold rate booking" not in restored else {}),
+        **({"Wallet used": meta.get("walletApplied")} if "Wallet balance" not in restored else {}),
     }
     meta.update({
         "cancelled": True, "cancelReason": reason, "cancelledOn": when,
         "statusBeforeCancel": invoice.status, "cancelRefund": float(refund),
         "cancelRefundMode": record["mode"] if record else "",
+        "creditsRestored": restored,
         "creditsToSettleByHand": {k: float(_money(v)) for k, v in not_cash.items() if _money(v) > 0},
     })
     invoice.metadata = meta

@@ -33,6 +33,8 @@ class BullionStock(ActiveModel):
     batch_number = models.CharField(max_length=120, db_index=True, blank=True, default="")
     barcode = models.CharField(max_length=120, db_index=True, blank=True, default="")
     metal_type = models.CharField(max_length=120, blank=True, default="24K Gold Bullion")
+    # GOLD or SILVER (core.metals); bars saved before silver existed are gold.
+    metal = models.CharField(max_length=10, default="GOLD", db_index=True)
     purity_percentage = models.DecimalField(max_digits=6, decimal_places=2, default=99.9)
     weight_grams = WeightField()
     fine_weight_grams = WeightField()

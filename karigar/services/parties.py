@@ -17,26 +17,36 @@ def n(value):
         return 0.0
 
 
+# Deposits earmarked for schemes / rate locks sit in Cashbook & Liability accounts
+# until redeemed onto an invoice; they must not clear open order/invoice khata dues early.
+EARMARKED_DEPOSIT_CATEGORIES = {"SCHEME_INSTALLMENT", "RATE_BOOKING_ADVANCE", "RATE_BOOKING_REFUND"}
+
+
 def _party_ledger_qs(party):
     q = Q(party=party) | Q(party_name__iexact=(party.name or "").strip())
     if (party.firm_name or "").strip():
         q |= Q(party_name__iexact=party.firm_name.strip())
-    return PartyLedgerEntry.objects.active().filter(q)
+    return PartyLedgerEntry.objects.active().filter(q).exclude(category__in=EARMARKED_DEPOSIT_CATEGORIES)
 
 
-def balance_for_party(party):
-    entries = list(_party_ledger_qs(party).values(
-        "transaction_type", "gold_weight_grams", "diamond_carats", "diamond_pieces", "amount", "category"
+def balance_for_party(party, up_to=None):
+    """Party balance; with up_to ('YYYY-MM-DD') only entries up to that day count."""
+    qs = _party_ledger_qs(party)
+    if up_to:
+        qs = qs.filter(entry_date__lte=str(up_to)[:10])
+    entries = list(qs.values(
+        "transaction_type", "gold_weight_grams", "diamond_carats", "diamond_pieces", "amount", "category", "metal"
     ))
     is_customer = str(getattr(party, "party_type", "") or "").upper() == "CUSTOMER"
     # Dealers: the gold / stones on their purchase bills are what we bought
     # from them, so those count up (shown as "Bought" on the card).
     is_dealer = str(getattr(party, "party_type", "") or "").upper() in ("DIAMOND_SUPPLIER", "BULLION_SUPPLIER")
 
-    def net(field, debit_positive=True):
+    def net(field, debit_positive=True, metal=None):
+        rows = entries if metal is None else [r for r in entries if (r.get("metal") or "GOLD") == metal]
         if debit_positive:
-            return sum(float(row[field] or 0) * (-1 if row["transaction_type"] == "CREDIT" else 1) for row in entries)
-        return sum(float(row[field] or 0) * (1 if row["transaction_type"] == "CREDIT" else -1) for row in entries)
+            return sum(float(row[field] or 0) * (-1 if row["transaction_type"] == "CREDIT" else 1) for row in rows)
+        return sum(float(row[field] or 0) * (1 if row["transaction_type"] == "CREDIT" else -1) for row in rows)
 
     # Value of everything bought from a dealer (purchase bills incl. GST).
     # Value of everything bought from a dealer, less goods sent back (debit notes).
@@ -46,7 +56,9 @@ def balance_for_party(party):
         bought_value -= sum(float(row["amount"] or 0) for row in entries if row["category"] == "PURCHASE_RETURN")
     return {
         "boughtValue": round(bought_value, 2),
-        "gold": round(net("gold_weight_grams", debit_positive=not (is_customer or is_dealer)), 3),
+        # Gold and silver are separate balances (each ledger row says its metal).
+        "gold": round(net("gold_weight_grams", debit_positive=not (is_customer or is_dealer), metal="GOLD"), 3),
+        "silver": round(net("gold_weight_grams", debit_positive=not (is_customer or is_dealer), metal="SILVER"), 3),
         "diaCts": round(net("diamond_carats", debit_positive=not (is_customer or is_dealer)), 3),
         "diaPcs": int(net("diamond_pieces", debit_positive=not (is_customer or is_dealer))),
         "cash": round(net("amount", debit_positive=not is_customer), 2),
@@ -72,11 +84,25 @@ def _customer_orders_and_invoices(party):
 MONEY_BACK_CATEGORIES = {"INVOICE_PAYMENT_REVERSAL", "INVOICE_REFUND", "SALES_RETURN_REFUND", "BILL_CANCEL_REFUND"}
 
 
-def _customer_summary(party, ledgers=None, orders_qs=None, invoices_qs=None):
+def _customer_summary(party, ledgers=None, orders_qs=None, invoices_qs=None, up_to=None):
     if orders_qs is None or invoices_qs is None:
         orders_qs, invoices_qs = _customer_orders_and_invoices(party)
     if ledgers is None:
         ledgers = list(_party_ledger_qs(party))
+    if up_to:
+        cutoff = str(up_to)[:10]
+        orders_qs = [
+            o for o in orders_qs
+            if str(o.order_date or (o.created_at.date().isoformat() if getattr(o, "created_at", None) else "") or "")[:10] <= cutoff
+        ]
+        invoices_qs = [
+            inv for inv in invoices_qs
+            if str(inv.invoice_date or (inv.created_at.date().isoformat() if getattr(inv, "created_at", None) else "") or "")[:10] <= cutoff
+        ]
+        ledgers = [
+            e for e in ledgers
+            if str(getattr(e, "entry_date", "") or "")[:10] <= cutoff
+        ]
 
     invoice_order_nos = {
         (inv.order_number or "").strip().upper()
@@ -108,8 +134,27 @@ def _customer_summary(party, ledgers=None, orders_qs=None, invoices_qs=None):
         - sum(float(e.amount or 0) for e in ledgers if (getattr(e, "category", "") or "") in MONEY_BACK_CATEGORIES),
         2,
     )
-    total_advance_paid = round(max(paid_from_docs, credit_ledger_cash), 2)
+    standalone_advances = round(
+        sum(
+            float(e.amount or 0)
+            for e in ledgers
+            if str(e.transaction_type or "").upper() == "CREDIT"
+            and (getattr(e, "category", "") or "") == "CUSTOMER_ADVANCE"
+        ),
+        2,
+    )
+    total_advance_paid = round(max(paid_from_docs + standalone_advances, credit_ledger_cash), 2)
     total_balance_due = round(max(0.0, total_order_value - total_advance_paid), 2)
+    refunded_cash = round(
+        sum(
+            float(e.amount or 0)
+            for e in ledgers
+            if str(e.transaction_type or "").upper() == "DEBIT"
+            and (getattr(e, "category", "") or "") in ("CASH_PAID", "CUSTOMER_REFUND")
+        ),
+        2,
+    )
+    customer_advance_balance = round(max(0.0, total_advance_paid - total_order_value - refunded_cash), 2)
 
     return {
         "totalOrdersCount": len(orders_qs),
@@ -118,31 +163,49 @@ def _customer_summary(party, ledgers=None, orders_qs=None, invoices_qs=None):
         "totalOrderValue": total_order_value,
         "totalAdvancePaid": total_advance_paid,
         "totalBalanceDue": total_balance_due,
+        "customerAdvanceBalance": customer_advance_balance,
     }
 
 
-def bal_fields(party):
-    current = balance_for_party(party)
+def _customer_refundable_credit(party, summary=None):
+    """Excess customer advance/credit available for cash refund."""
+    summary = summary if summary is not None else _customer_summary(party)
+    refunded = sum(
+        float(e.amount or 0)
+        for e in _party_ledger_qs(party)
+        if str(e.transaction_type or "").upper() == "DEBIT" and (e.category or "") in ("CASH_PAID", "CUSTOMER_REFUND")
+    )
+    return round(
+        max(0.0, float(summary.get("totalAdvancePaid") or 0) - float(summary.get("totalOrderValue") or 0) - refunded),
+        2,
+    )
+
+
+def bal_fields(party, up_to=None):
+    """Balances for the party list; up_to = a past day from the top-bar date."""
+    current = balance_for_party(party, up_to=up_to)
     base = {
         "currentGoldBalanceGrams": current["gold"],
+        "currentSilverBalanceGrams": current.get("silver", 0.0),
         "currentDiamondBalanceCts": current["diaCts"],
         "currentDiamondBalancePcs": current["diaPcs"],
         "currentLedgerBalanceCash": current["cash"],
         "totalPurchasedValue": current.get("boughtValue", 0.0),
     }
     if str(party.party_type or "").upper() == "CUSTOMER":
-        base.update(_customer_summary(party))
+        base.update(_customer_summary(party, up_to=up_to) if up_to else _customer_summary(party))
     return base
 
 
 def balance_from_id(pk):
     party = PartyAccount.objects.active().filter(pk=int(pk)).first() if str(pk).isdigit() else None
     if not party:
-        return {"gold": 0, "diaCts": 0, "diaPcs": 0, "cash": 0}
+        return {"gold": 0, "silver": 0, "diaCts": 0, "diaPcs": 0, "cash": 0}
     return balance_for_party(party)
 
 
-def party_statement(party_id):
+def party_statement(party_id, up_to=None):
+    """Passbook; up_to ('YYYY-MM-DD') shows it as it stood at the end of that day."""
     if not str(party_id).isdigit():
         return None
     party = PartyAccount.objects.active().filter(pk=int(party_id)).first()
@@ -152,7 +215,10 @@ def party_statement(party_id):
     from billing.serializers import TaxInvoiceSerializer
     from orders.utils import order_payload
 
-    ledgers = list(_party_ledger_qs(party).order_by("entry_date", "id"))
+    ledger_qs = _party_ledger_qs(party)
+    if up_to:
+        ledger_qs = ledger_qs.filter(entry_date__lte=str(up_to)[:10])
+    ledgers = list(ledger_qs.order_by("entry_date", "id"))
     orders_qs, invoices_qs = _customer_orders_and_invoices(party)
     tx_rows = PartyLedgerEntrySerializer(ledgers, many=True).data
 
@@ -204,7 +270,11 @@ def party_statement(party_id):
                         "description": f"Sales return {ret.get('creditNoteNumber')} on bill {inv_no}: {ret.get('description') or ''}",
                     })
 
-    balances = balance_for_party(party)
+    if up_to:
+        # Bill / credit-note rows added above also stop at that day.
+        tx_rows = [r for r in tx_rows if not str(r.get("date") or r.get("entryDate") or "")[:10]
+                   or str(r.get("date") or r.get("entryDate") or "")[:10] <= str(up_to)[:10]]
+    balances = balance_for_party(party, up_to=up_to)
     summary = {**balances}
     if str(party.party_type or "").upper() == "CUSTOMER":
         summary.update(_customer_summary(party, ledgers=ledgers, orders_qs=orders_qs, invoices_qs=invoices_qs))
@@ -257,14 +327,20 @@ def _record_party_action(party_id, payload, action):
         "notes": payload.get("notes", ""),
     }
 
+    # Gold or silver: as chosen on the form, else from the purity (925 -> silver).
+    from core.metals import metal_of_purity, norm_metal
+
+    metal = norm_metal(payload.get("metal"), default=metal_of_purity(payload.get("goldPurity") or "18K"))
+    metal_word = "silver" if metal == "SILVER" else "gold"
+
     if action == "issue-gold":
         from inventory.services import InsufficientStock, issue_bullion
         if gross <= 0:
-            return None, "Enter the gold weight to issue."
+            return None, f"Enter the {metal_word} weight to issue."
         try:
             issue_bullion(
                 gross, reference_number=str(payload.get("jobCardNumber") or ""),
-                note=f"Issued to {party.name}", movement_type="KARIGAR_ISSUE",
+                note=f"Issued to {party.name}", movement_type="KARIGAR_ISSUE", metal=metal,
             )
         except InsufficientStock as exc:
             return None, str(exc)
@@ -274,12 +350,16 @@ def _record_party_action(party_id, payload, action):
             "gold_weight_grams": Decimal(str(gross)),
             "net_weight_grams": Decimal(str(n(payload.get("netWeightGrams")) or gross)),
             "gold_purity": payload.get("goldPurity", "18K"),
+            "metal": metal,
             "job_card_number": payload.get("jobCardNumber", ""),
             "design_number": payload.get("designNumber", ""),
-            "description": f"Issued {gross:.3f}g gold to {party.name}",
+            "description": f"Issued {gross:.3f}g {metal_word} to {party.name}",
         })
     elif action == "receive-gold":
-        from inventory.services import purity_for_karat, receive_bullion
+        from inventory.services import receive_bullion, resolve_purity_percentage
+
+        def purity_for_karat(label):  # also knows silver purities from the masters
+            return resolve_purity_percentage(label)
         weight = n(payload.get("finishedWeightGrams", payload.get("grossWeightGrams")))
         scrap = n(payload.get("scrapWeightGrams"))
         unused = n(payload.get("unusedWeightGrams"))
@@ -296,19 +376,28 @@ def _record_party_action(party_id, payload, action):
         scrap_batch = receive_bullion(scrap, scrap=True, source=source, reference_number=job_card,
                                       purity_percentage=payload.get("purityPercentage"),
                                       fallback_purity=purity_for_karat(payload.get("goldPurity")),
-                                      note=f"Scrap from {party.name}")
+                                      note=f"Scrap from {party.name}", metal=metal)
         unused_batch = receive_bullion(unused, scrap=False, source=source, reference_number=job_card,
                                        purity_percentage=payload.get("purityPercentage"),
                                        fallback_purity=purity_for_karat(payload.get("goldPurity")),
-                                       note=f"Unused gold returned by {party.name}")
+                                       note=f"Unused {metal_word} returned by {party.name}", metal=metal)
+        # Loss on this job against the wastage agreed with the karigar.
+        job_base = weight + scrap + unused + loss
+        loss_pct = round(loss / job_base * 100, 2) if job_base else 0.0
+        allowed_pct = agreed_wastage_pct(party)
+        excess = round(max(0.0, loss - job_base * allowed_pct / 100), 3)
         entry_kwargs["extra"] = {
             "unusedGoldGrams": unused,
             "scrapBatch": scrap_batch.batch_number if scrap_batch else "",
             "unusedGoldBatch": unused_batch.batch_number if unused_batch else "",
+            "lossPercent": loss_pct,
+            "wastageAllowedPercent": allowed_pct,
+            "excessLossGrams": excess,
         }
         entry_kwargs.update({
             "category": "GOLD_RETURN",
             "transaction_type": "CREDIT",
+            "metal": metal,
             "gold_weight_grams": Decimal(str(round(weight + scrap + unused, 3))),
             "finished_weight_grams": Decimal(str(weight)),
             "scrap_weight_grams": Decimal(str(scrap)),
@@ -316,7 +405,8 @@ def _record_party_action(party_id, payload, action):
             "diamond_carats": Decimal(str(diamond_carats)),
             "diamond_pieces": diamond_pieces,
             "job_card_number": payload.get("jobCardNumber", ""),
-            "description": f"Received finished gold from {party.name}",
+            "description": f"Received finished {metal_word} from {party.name}" + (
+                f" - loss {loss_pct}% is over the agreed {allowed_pct}% by {excess:.3f}g" if excess > 0 else ""),
         })
         if payload.get("autoAddToStock") and weight > 0:
             from inventory.services import material_sources
@@ -395,6 +485,13 @@ def _record_party_action(party_id, payload, action):
     elif action in ("pay-cash", "bhav-cut"):
         if amount <= 0:
             return None, "Amount must be greater than zero."
+        if action == "pay-cash" and str(party.party_type or "").upper() == "CUSTOMER":
+            summary = _customer_summary(party)
+            refundable = _customer_refundable_credit(party, summary)
+            if refundable <= 0:
+                return None, f"{party.name}'s account is fully settled with no refundable credit balance."
+            if amount > refundable + 0.01:
+                return None, f"Payout ₹{amount:,.2f} exceeds {party.name}'s refundable credit balance (₹{refundable:,.2f})."
         entry_kwargs.update({
             "category": "BHAV_CUT" if action == "bhav-cut" else "CASH_PAID",
             "transaction_type": "DEBIT",
@@ -405,26 +502,140 @@ def _record_party_action(party_id, payload, action):
         if action == "bhav-cut":
             rate = n(payload.get("goldRatePerGram", payload.get("ratePerGram")))
             entry_kwargs.update({
+                "metal": metal,
                 "gold_weight_grams": Decimal(str(round(amount / rate, 3) if rate > 0 else 0)),
                 "bhav_rate_per_gram": Decimal(str(rate)),
             })
     elif action == "receive-cash":
         if amount <= 0:
             return None, "Amount must be greater than zero."
-        entry_kwargs.update({
-            "category": "CASH_RECEIVED",
-            "transaction_type": "CREDIT",
-            "amount": Decimal(str(amount)),
-            "payment_mode": payload.get("paymentMode", "Cash"),
-            "description": f"Received ₹{amount:,.2f} from {party.name}",
-        })
+        is_advance = bool(payload.get("isAdvance")) or str(
+            payload.get("receiptType") or payload.get("category") or ""
+        ).upper() in ("ADVANCE", "CUSTOMER_ADVANCE", "ADVANCE_DEPOSIT")
+        if str(party.party_type or "").upper() == "CUSTOMER":
+            summary = _customer_summary(party)
+            due = float(summary.get("totalBalanceDue") or 0)
+            if not is_advance:
+                if due <= 0:
+                    return None, f"{party.name}'s account is already fully settled (₹0 due). Book a new order or switch to Advance Deposit."
+                if amount > due + 0.01:
+                    return None, f"Receipt ₹{amount:,.2f} exceeds {party.name}'s pending balance due (₹{due:,.2f})."
+            remaining = Decimal(str(round(min(amount, due) if due > 0 else 0.0, 2)))
+            due_applied = remaining
+            advance_part = round(amount - float(due_applied), 2)
+            orders_qs, invoices_qs = _customer_orders_and_invoices(party)
+            invoiced_order_nos = {
+                (inv.order_number or "").strip().upper()
+                for inv in invoices_qs
+                if (inv.order_number or "").strip()
+            }
+            from billing.lifecycle import amount_due
+            for inv in sorted(invoices_qs, key=lambda x: (x.invoice_date or "", x.pk)):
+                if remaining <= 0:
+                    break
+                inv_due = amount_due(inv)
+                if inv_due > 0:
+                    take = min(remaining, inv_due)
+                    inv.paid_amount = (inv.paid_amount or Decimal("0.00")) + take
+                    left_due = amount_due(inv)
+                    new_st = "PAID" if left_due <= Decimal("0.01") else "PARTIAL"
+                    inv.payment_status = new_st
+                    inv.status = new_st
+                    meta = dict(inv.metadata or {})
+                    meta["advancePaid"] = float(inv.paid_amount)
+                    meta["balanceDue"] = float(left_due)
+                    inv.metadata = meta
+                    inv.save(update_fields=["paid_amount", "payment_status", "status", "metadata", "updated_at"])
+                    if inv.order_id:
+                        inv_ord = inv.order
+                        if inv_ord and inv_ord.is_active:
+                            inv_ord.paid_amount = inv.paid_amount
+                            inv_ord.balance_due = max(
+                                Decimal("0.00"),
+                                (inv_ord.total_amount or Decimal("0.00"))
+                                - inv_ord.paid_amount
+                                - (inv_ord.old_gold_adjustment or Decimal("0.00")),
+                            )
+                            inv_ord.save(update_fields=["paid_amount", "balance_due", "updated_at"])
+                    remaining -= take
+            for ord_obj in sorted(orders_qs, key=lambda x: (x.order_date or "", x.pk)):
+                if remaining <= 0:
+                    break
+                if (ord_obj.order_number or "").strip().upper() in invoiced_order_nos:
+                    continue
+                if str(ord_obj.status or "").upper() == "CANCELLED":
+                    continue
+                ord_due = max(
+                    Decimal("0.00"),
+                    (ord_obj.total_amount or Decimal("0.00"))
+                    - (ord_obj.paid_amount or Decimal("0.00"))
+                    - (ord_obj.old_gold_adjustment or Decimal("0.00")),
+                )
+                if ord_due > 0:
+                    take = min(remaining, ord_due)
+                    ord_obj.paid_amount = (ord_obj.paid_amount or Decimal("0.00")) + take
+                    ord_obj.balance_due = max(Decimal("0.00"), ord_due - take)
+                    payments = list(ord_obj.payments or [])
+                    payments.append({
+                        "voucherNo": entry_kwargs["voucher_no"],
+                        "amount": float(take),
+                        "date": entry_kwargs["entry_date"],
+                        "mode": payload.get("paymentMode", "Cash"),
+                        "source": "PARTY_RECEIPT",
+                    })
+                    ord_obj.payments = payments
+                    ord_obj.save(update_fields=["paid_amount", "balance_due", "payments", "updated_at"])
+                    remaining -= take
+            if float(due_applied) > 0 and advance_part > 0:
+                PartyLedgerEntry.objects.create(**{
+                    **entry_kwargs,
+                    "category": "CASH_RECEIVED",
+                    "transaction_type": "CREDIT",
+                    "amount": Decimal(str(round(float(due_applied), 2))),
+                    "payment_mode": payload.get("paymentMode", "Cash"),
+                    "description": f"Due settlement ₹{float(due_applied):,.2f} from {party.name}",
+                })
+                entry_kwargs.update({
+                    "voucher_no": make_code("ADV"),
+                    "category": "CUSTOMER_ADVANCE",
+                    "transaction_type": "CREDIT",
+                    "amount": Decimal(str(advance_part)),
+                    "payment_mode": payload.get("paymentMode", "Cash"),
+                    "description": str(payload.get("purpose") or "").strip() or f"Advance deposit ₹{advance_part:,.2f} from {party.name}",
+                })
+            elif advance_part > 0:
+                entry_kwargs.update({
+                    "category": "CUSTOMER_ADVANCE",
+                    "transaction_type": "CREDIT",
+                    "amount": Decimal(str(advance_part)),
+                    "payment_mode": payload.get("paymentMode", "Cash"),
+                    "description": str(payload.get("purpose") or "").strip() or f"Advance deposit ₹{advance_part:,.2f} from {party.name}",
+                })
+            else:
+                entry_kwargs.update({
+                    "category": "CASH_RECEIVED",
+                    "transaction_type": "CREDIT",
+                    "amount": Decimal(str(amount)),
+                    "payment_mode": payload.get("paymentMode", "Cash"),
+                    "description": f"Received ₹{amount:,.2f} from {party.name}",
+                })
+        else:
+            entry_kwargs.update({
+                "category": "CUSTOMER_ADVANCE" if is_advance else "CASH_RECEIVED",
+                "transaction_type": "CREDIT",
+                "amount": Decimal(str(amount)),
+                "payment_mode": payload.get("paymentMode", "Cash"),
+                "description": str(payload.get("purpose") or "").strip() or (
+                    f"Advance received ₹{amount:,.2f} from {party.name}" if is_advance else f"Received ₹{amount:,.2f} from {party.name}"
+                ),
+            })
     elif action == "labour-bill":
         gold = n(payload.get("goldWeightGrams"))
         making_rate = n(payload.get("makingRatePerGram", party.making_rate_per_gram))
-        making = n(payload.get("makingAmount")) or round(gold * making_rate)
+        making = n(payload.get("makingAmount")) or round(gold * making_rate, 2)
         setting_count = int(n(payload.get("settingStoneCount")))
         setting_rate = n(payload.get("settingRatePerStone", party.setting_rate_per_stone))
-        setting = n(payload.get("settingAmount")) or round(setting_count * setting_rate)
+        setting = n(payload.get("settingAmount")) or round(setting_count * setting_rate, 2)
         other = n(payload.get("cadLaserCharges"))
         bill_amount = n(payload.get("totalBillAmount")) or making + setting + other
         if bill_amount <= 0:
@@ -461,6 +672,23 @@ def find_ledger_entry(identifier):
 DEFAULT_LOSS_ALERT_PCT = 2.0
 
 
+def _shop_loss_alert_pct():
+    from core.services.settings import get_settings_data
+    manufacturing = (get_settings_data() or {}).get("manufacturing") or {}
+    return float(manufacturing.get("goldLossAlertPct") or DEFAULT_LOSS_ALERT_PCT)
+
+
+def agreed_wastage_pct(party, default=None):
+    """Wastage (ghat) agreed with this karigar, e.g. 3% on chains; else the shop's alert %."""
+    try:
+        own = float((party.extra or {}).get("wastagePercent") or 0)
+    except (TypeError, ValueError):
+        own = 0.0
+    if own > 0:
+        return own
+    return _shop_loss_alert_pct() if default is None else float(default)
+
+
 def material_balances(loss_alert_pct=None):
     """Per karigar: gold and diamonds issued, how each came back (in finished
     pieces, as scrap, unused), recorded loss and what they still hold.
@@ -470,17 +698,27 @@ def material_balances(loss_alert_pct=None):
     default comes from settings.manufacturing.goldLossAlertPct (2%).
     """
     if loss_alert_pct is None:
-        from core.services.settings import get_settings_data
-        manufacturing = (get_settings_data() or {}).get("manufacturing") or {}
-        loss_alert_pct = float(manufacturing.get("goldLossAlertPct") or DEFAULT_LOSS_ALERT_PCT)
+        loss_alert_pct = _shop_loss_alert_pct()
 
     rows = []
     parties = PartyAccount.objects.active().exclude(party_type__iexact="CUSTOMER").order_by("name")
     for party in parties:
         g = {"issued": 0.0, "finished": 0.0, "scrap": 0.0, "unused": 0.0, "loss": 0.0}
         d = {"issued": 0.0, "set": 0.0, "returned": 0.0}
+        silver = {"issued": 0.0, "back": 0.0, "loss": 0.0}
         for e in _party_ledger_qs(party):
             extra = e.extra or {}
+            if (e.metal or "GOLD") == "SILVER":
+                # Silver is reconciled on its own; it never mixes into the gold figures.
+                if e.category == "GOLD_ISSUE" and e.transaction_type == "DEBIT":
+                    silver["issued"] += float(e.gold_weight_grams or 0)
+                elif e.category == "GOLD_RETURN":
+                    silver["back"] += float(e.finished_weight_grams or 0) + float(e.scrap_weight_grams or 0) + float(extra.get("unusedGoldGrams") or 0)
+                    silver["loss"] += float(e.gold_loss_grams or 0)
+                    unused_dia = float(extra.get("unusedDiamondCarats") or 0)
+                    d["set"] += float(e.diamond_carats or 0) - unused_dia
+                    d["returned"] += unused_dia
+                continue
             if e.category == "GOLD_ISSUE" and e.transaction_type == "DEBIT":
                 g["issued"] += float(e.gold_weight_grams or 0)
             elif e.category == "GOLD_RETURN":
@@ -497,10 +735,14 @@ def material_balances(loss_alert_pct=None):
                 d["returned"] += float(e.diamond_carats or 0)
         opening_gold = float(party.opening_gold_balance_grams or 0)
         opening_dia = float(party.opening_diamond_balance_cts or 0)
-        if not any(g.values()) and not any(d.values()) and not opening_gold and not opening_dia:
+        if not any(g.values()) and not any(d.values()) and not any(silver.values()) and not opening_gold and not opening_dia:
             continue
         accounted = g["finished"] + g["scrap"] + g["unused"] + g["loss"]
         loss_pct = round(g["loss"] / accounted * 100, 2) if accounted else 0.0
+        allowed_pct = agreed_wastage_pct(party, loss_alert_pct)
+        excess_gold = max(0.0, g["loss"] - accounted * allowed_pct / 100)
+        silver_base = silver["back"] + silver["loss"]
+        silver_loss_pct = round(silver["loss"] / silver_base * 100, 2) if silver_base else 0.0
         held_gold = opening_gold + g["issued"] - g["finished"] - g["scrap"] - g["unused"]
         rows.append({
             "partyId": str(party.pk),
@@ -513,9 +755,18 @@ def material_balances(loss_alert_pct=None):
                 "unusedReturnedGrams": round(g["unused"], 3),
                 "recordedLossGrams": round(g["loss"], 3),
                 "lossPercent": loss_pct,
+                "excessLossGrams": round(excess_gold, 3),
                 # Still with the karigar: work in progress plus recorded loss.
                 "heldGrams": round(held_gold, 3),
                 "inProgressGrams": round(held_gold - g["loss"], 3),
+            },
+            "silver": {
+                "issuedGrams": round(silver["issued"], 3),
+                "returnedGrams": round(silver["back"], 3),
+                "recordedLossGrams": round(silver["loss"], 3),
+                "lossPercent": silver_loss_pct,
+                "excessLossGrams": round(max(0.0, silver["loss"] - silver_base * allowed_pct / 100), 3),
+                "heldGrams": round(silver["issued"] - silver["back"], 3),
             },
             "diamonds": {
                 "openingCarats": round(opening_dia, 3),
@@ -524,7 +775,9 @@ def material_balances(loss_alert_pct=None):
                 "returnedCarats": round(d["returned"], 3),
                 "heldCarats": round(opening_dia + d["issued"] - d["set"] - d["returned"], 3),
             },
-            "lossAlert": loss_pct > loss_alert_pct,
+            # Agreed wastage for this karigar (or the shop's %): loss above it is flagged.
+            "allowedWastagePercent": allowed_pct,
+            "lossAlert": loss_pct > allowed_pct or silver_loss_pct > allowed_pct,
         })
     return {"lossAlertPercent": loss_alert_pct, "karigars": rows,
             "flaggedCount": sum(1 for r in rows if r["lossAlert"])}

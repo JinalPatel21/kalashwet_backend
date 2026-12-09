@@ -193,6 +193,34 @@ class SystemAuditView(ERPAPIView):
         return self.respond(audit_summary())
 
 
+class SystemActivityView(ERPAPIView):
+    """GET /v1/system/activity?search=&user=&limit=: latest changes made in the ERP, newest first."""
+    erp_module = "SYSTEM_AUDIT"
+    erp_permission_key = "SYSTEM_AUDIT"
+
+    def get(self, request):
+        from django.db.models import Q
+
+        from core.models import ActivityLog
+
+        qs = ActivityLog.objects.all()
+        user = str(request.query_params.get("user") or "").strip()
+        search = str(request.query_params.get("search") or "").strip()
+        if user:
+            qs = qs.filter(user_name__icontains=user)
+        if search:
+            qs = qs.filter(Q(path__icontains=search) | Q(body__icontains=search))
+        try:
+            limit = max(1, min(500, int(request.query_params.get("limit") or 200)))
+        except ValueError:
+            limit = 200
+        rows = [{
+            "id": row.pk, "at": row.created_at.isoformat(), "user": row.user_name or "unknown",
+            "method": row.method, "path": row.path, "status": row.status_code, "body": row.body, "ip": row.ip,
+        } for row in qs[:limit]]
+        return self.respond(rows)
+
+
 class SystemBackupView(ERPAPIView):
     erp_module = "SYSTEM_AUDIT"
     erp_permission_key = "SYSTEM_AUDIT"

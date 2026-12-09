@@ -95,6 +95,12 @@ def save_manufacturing_order(data, instance=None):
             ),
         )
     )
+    fin_advance = (row.get("financials") or {}).get("advancePaid") if isinstance(row.get("financials"), dict) else None
+    if "paidAmount" not in row and "advancePaid" not in row and fin_advance not in (None, ""):
+        # financials.advancePaid is the booking advance only: payments collected
+        # later (Collect Payment) stay paid when the order is edited.
+        later_payments = row.get("payments") if isinstance(row.get("payments"), list) else (instance.payments if instance else [])
+        paid = _num(fin_advance) + sum(_num((p or {}).get("amount")) for p in later_payments or [] if isinstance(p, dict))
     old_gold = _num(row.get("oldGoldAdjustment", instance.old_gold_adjustment if instance else 0))
     balance_due = _num(row.get("balanceDue", max(0.0, total - paid - old_gold)))
 
@@ -117,6 +123,7 @@ def save_manufacturing_order(data, instance=None):
     metadata = dict(instance.metadata or {}) if instance else {}
     metadata.update({k: v for k, v in row.items() if k not in typed_keys})
 
+    specs = row.get("specs") if isinstance(row.get("specs"), dict) else {}
     fields = {
         "order_number": order_number,
         "status": str(row.get("status") or (instance.status if instance else "BOOKED")),
@@ -126,7 +133,7 @@ def save_manufacturing_order(data, instance=None):
         "customer_email": str(row.get("customerEmail") or customer.get("email") or (instance.customer_email if instance else "")),
         "design_number": str(row.get("designNumber") or (instance.design_number if instance else "")),
         "title": str(row.get("title") or (instance.title if instance else "")),
-        "purity": str(row.get("purity") or (instance.purity if instance else "18K")),
+        "purity": str(row.get("purity") or specs.get("purity") or (instance.purity if instance else "18K")),
         "subtotal": Decimal(str(_num(row.get("subtotal", instance.subtotal if instance else 0)))),
         "discount": Decimal(str(_num(row.get("discount", instance.discount if instance else 0)))),
         "total_amount": Decimal(str(total)),
@@ -140,11 +147,65 @@ def save_manufacturing_order(data, instance=None):
         "metadata": metadata,
     }
     if instance is None:
-        return ManufacturingOrder.objects.create(**fields)
-    for k, v in fields.items():
-        setattr(instance, k, v)
-    instance.save()
-    return instance
+        order = ManufacturingOrder.objects.create(**fields)
+    else:
+        for k, v in fields.items():
+            setattr(instance, k, v)
+        instance.save()
+        order = instance
+    sync_order_advance(order)
+    return order
+
+
+ADVANCE_CATEGORY = "ORDER_ADVANCE"
+
+
+def advance_amount(order):
+    """Advance taken when the order was booked (or edited): what was paid,
+    less payments collected later (those have their own ORDER_PAYMENT entry)."""
+    later = sum(_num((p or {}).get("amount")) for p in (order.payments or []) if isinstance(p, dict))
+    return max(0.0, round(_num(order.paid_amount) - later, 2))
+
+
+def sync_order_advance(order):
+    """Keep one cashbook receipt (ORDER_ADVANCE, CREDIT) for the order's
+    booking advance, so the Daily Cashbook shows it as an inflow on the order date.
+    Editing the advance updates that receipt; removing it (or deleting the order) removes it."""
+    from karigar.models import PartyLedgerEntry
+
+    meta = order.metadata or {}
+    fin = meta.get("financials") if isinstance(meta.get("financials"), dict) else {}
+    amount = advance_amount(order) if order.is_active and order.status != "CANCELLED" else 0.0
+    rows = list(PartyLedgerEntry.objects.active().filter(order_id=str(order.pk), category=ADVANCE_CATEGORY))
+    if amount <= 0:
+        for row in rows:
+            row.is_active = False
+            row.save(update_fields=["is_active", "updated_at"])
+        return None
+    # The edit form sends no payment mode: keep the one the advance was taken in.
+    mode = str(fin.get("advancePaymentMode") or meta.get("paymentMode") or meta.get("advancePaymentMode")
+               or (rows[0].payment_mode if rows else "") or "Cash")
+    values = {
+        "entry_date": str(order.order_date or date.today().isoformat())[:10],
+        "transaction_type": "CREDIT",
+        "amount": Decimal(str(amount)),
+        "party_name": order.customer_name or "Customer",
+        "party_type": "CUSTOMER",
+        "description": f"Advance received for order {order.order_number}",
+        "payment_mode": mode,
+    }
+    row = rows[0] if rows else None
+    for extra in rows[1:]:
+        extra.is_active = False
+        extra.save(update_fields=["is_active", "updated_at"])
+    if row is None:
+        return PartyLedgerEntry.objects.create(voucher_no=make_code("ADV"), category=ADVANCE_CATEGORY,
+                                               order_id=str(order.pk), **values)
+    if any(getattr(row, k) != v for k, v in values.items()):
+        for k, v in values.items():
+            setattr(row, k, v)
+        row.save()
+    return row
 
 
 @transaction.atomic
@@ -184,6 +245,11 @@ def update_job_card_stage(identifier, payload):
 
 
 def _purity_rate(purity, rates):
+    from core.metals import SILVER, metal_of_purity, silver_purity_rates
+
+    if metal_of_purity(purity) == SILVER:
+        # Silver purity from the masters (925, 999, ...): silver rate, never a gold karat.
+        return _num(silver_purity_rates(rates or {}).get(str(purity or "").strip().upper()))
     code = str(purity or "18K").upper()
     for token, key, factor in (
         ("24", "gold24k", 0.999),
@@ -229,7 +295,7 @@ def build_invoice_items_from_order(instance, taxable_total=0.0):
             gross_wt = round(net_wt + dia_cts * 0.2, 3)
 
         gold_rate = _num(it.get("goldRatePerGram") or specs.get("goldRatePerGram")) or _purity_rate(purity, rates)
-        gold_val = _num(it.get("goldValue")) or round(net_wt * gold_rate)
+        gold_val = _num(it.get("goldValue")) or round(net_wt * gold_rate, 2)  # keep paise
 
         dia_items = factory_data.get("diamondItems") if idx == 0 else None
         dia_breakdown = list(it.get("diamondBreakdown") or [])
@@ -244,7 +310,8 @@ def build_invoice_items_from_order(instance, taxable_total=0.0):
                     "pieces": int(_num(d.get("pieces")) or (1 if d_cts > 0 else 0)),
                     "carats": d_cts,
                     "rate": d_rate,
-                    "amount": _num(d.get("amount")) or round(d_cts * d_rate),
+                    # carats x rate to the paisa (older orders saved a rounded amount)
+                    "amount": round(d_cts * d_rate, 2) if d_cts > 0 and d_rate > 0 else _num(d.get("amount")),
                 })
 
         dia_pcs = int(_num(it.get("diamondPieces") or factory_data.get("diamondPieces") or sum(_num(d.get("pieces")) for d in dia_breakdown)))

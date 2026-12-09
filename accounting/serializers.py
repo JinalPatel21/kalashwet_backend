@@ -124,6 +124,7 @@ class OldGoldVoucherSerializer(serializers.ModelSerializer):
     stockDisposition = serializers.CharField(source="stock_disposition")
     paymentMode = serializers.CharField(source="payment_mode")
     paymentRef = serializers.CharField(source="payment_ref")
+    metal = serializers.CharField(required=False)
     createdAt = serializers.DateTimeField(source="created_at", read_only=True)
 
     class Meta:
@@ -131,7 +132,7 @@ class OldGoldVoucherSerializer(serializers.ModelSerializer):
         fields = [
             "id", "voucherNumber", "date", "customer", "items", "summary",
             "settlementType", "relatedOrderNumber", "stockDisposition",
-            "paymentMode", "paymentRef", "notes", "createdAt",
+            "paymentMode", "paymentRef", "notes", "metal", "createdAt",
         ]
 
     def get_customer(self, obj):
@@ -278,6 +279,7 @@ class RefiningBatchSerializer(serializers.ModelSerializer):
     meltingLossGrams = serializers.FloatField(source="melting_loss_grams", required=False, default=0)
     refiningCharges = serializers.FloatField(source="refining_charges", required=False, default=0)
     bullionBatchNumber = serializers.CharField(source="bullion_batch_number", required=False, allow_blank=True, default="")
+    metal = serializers.CharField(required=False, default="GOLD")
 
     class Meta:
         from accounting.models import RefiningBatch
@@ -286,7 +288,7 @@ class RefiningBatchSerializer(serializers.ModelSerializer):
             "id", "batchNumber", "batchDate", "refineryName", "sourceVoucherIds",
             "workshopDustGrams", "grossInputGrams", "expectedFineGrams", "returnedFineGrams",
             "assayPurityPct", "meltingLossGrams", "refiningCharges", "status",
-            "bullionBatchNumber", "notes", "created_at",
+            "bullionBatchNumber", "notes", "metal", "created_at",
         ]
 
     def get_id(self, obj):

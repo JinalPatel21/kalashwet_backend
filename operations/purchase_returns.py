@@ -40,7 +40,7 @@ def _fail(message, field="purchaseId"):
 
 def _kind(raw, receipt):
     cat = str(raw.get("category") or receipt.category or "jewellery").lower()
-    if cat in ("bullion", "gold"):
+    if cat in ("bullion", "gold", "silver"):
         return "bullion"
     if cat in ("diamonds", "diamond"):
         return "diamonds"
@@ -155,7 +155,8 @@ def _take_back_stock(line, quantity, debit_note):
         bar = BullionStock.objects.select_for_update().filter(pk=int(stock_id), is_active=True).first()
         if bar is None or bar.status != "IN_STOCK" or _dec(bar.weight_grams) < quantity:
             have = _dec(bar.weight_grams) if bar is not None and bar.status == "IN_STOCK" else Decimal("0")
-            _fail(f"Only {have:,.3f} g of this gold is still in the vault (the rest was issued or used).", "quantity")
+            word = "silver" if bar is not None and bar.metal == "SILVER" else "gold"
+            _fail(f"Only {have:,.3f} g of this {word} is still in the vault (the rest was issued or used).", "quantity")
         share = quantity / _dec(bar.weight_grams)
         fine_back = (_dec(bar.fine_weight_grams) * share).quantize(Decimal("0.001"))
         bar.weight_grams = _dec(bar.weight_grams) - quantity
@@ -166,7 +167,7 @@ def _take_back_stock(line, quantity, debit_note):
         StockMovement.objects.create(category="bullion", item_id=stock_id, sku_or_lot=bar.batch_number,
                                      movement_type="PURCHASE_RETURN", weight_delta=-quantity,
                                      reference_number=debit_note, note=f"Returned to supplier ({debit_note})")
-        return {"grams": quantity, "carats": Decimal("0"), "pieces": 0}
+        return {"grams": quantity, "carats": Decimal("0"), "pieces": 0, "metal": bar.metal or "GOLD"}
     if kind == "diamonds":
         lot = DiamondLot.objects.select_for_update().filter(pk=int(stock_id), is_active=True).first()
         if lot is None or _dec(lot.available_carats) < quantity:
@@ -289,7 +290,7 @@ def create_purchase_return(data):
         # Dealer khata: the bill amount (and grams / carats) come off what we bought.
         PartyLedgerEntry.objects.create(
             voucher_no=debit_note, entry_date=when, category="PURCHASE_RETURN", transaction_type="DEBIT",
-            amount=total, gold_weight_grams=moved["grams"], diamond_carats=moved["carats"],
+            amount=total, gold_weight_grams=moved["grams"], metal=moved.get("metal") or "GOLD", diamond_carats=moved["carats"],
             diamond_pieces=moved["pieces"], payment_mode="Debit Note",
             description=f"Debit note {debit_note}: {line['description']} returned (bill {receipt.receipt_number})"[:300],
             notes=reason, extra={**link, "taxAmount": float(gst)}, **party_fields)

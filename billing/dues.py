@@ -83,49 +83,99 @@ def _profiles():
     return by_phone, by_name
 
 
-def _open_bills():
+def _open_bills(day=None):
+    """Bills and unbilled orders with money due; with day (a past date) as it stood at the end of that day."""
+    from orders.models import ManufacturingOrder
+
+    if day is not None:
+        from reports.services.as_of import _bill_money_history, booked_on, invoice_due_as_of
+
+        history = _bill_money_history()
+        billed_orders = set()
+        for inv in TaxInvoice.objects.all().order_by("invoice_date", "id"):
+            due = invoice_due_as_of(inv, day, history)
+            if due is not None:
+                if inv.order_id:
+                    billed_orders.add(inv.order_id)
+                if due > 0.5:
+                    yield {"kind": "BILL", "obj": inv, "id": str(inv.pk), "number": inv.invoice_number,
+                           "date": inv.invoice_date, "customerName": inv.customer_name,
+                           "customerPhone": inv.customer_phone, "total": float(inv.total_amount),
+                           "due": due, "metadata": inv.metadata or {}}
+        for ord_obj in ManufacturingOrder.objects.active().exclude(status="CANCELLED").order_by("order_date", "id"):
+            if ord_obj.pk in billed_orders:
+                continue
+            b_dt = booked_on(ord_obj)
+            if b_dt and b_dt > day:
+                continue
+            due = max(0.0, float(ord_obj.balance_due or 0))
+            if due > 0.5:
+                yield {"kind": "ORDER", "obj": ord_obj, "id": f"order-{ord_obj.pk}",
+                       "number": f"{ord_obj.order_number} (Order)", "date": ord_obj.order_date,
+                       "customerName": ord_obj.customer_name, "customerPhone": ord_obj.customer_phone,
+                       "total": float(ord_obj.total_amount), "due": due, "metadata": ord_obj.metadata or {}}
+        return
+
+    billed_order_ids = set(
+        TaxInvoice.objects.active().exclude(status="CANCELLED").exclude(order_id=None).values_list("order_id", flat=True)
+    )
     for inv in TaxInvoice.objects.active().order_by("invoice_date", "id"):
         if is_cancelled(inv):
             continue
         due = amount_due(inv)
         if due > 0.5:
-            yield inv, due
+            yield {"kind": "BILL", "obj": inv, "id": str(inv.pk), "number": inv.invoice_number,
+                   "date": inv.invoice_date, "customerName": inv.customer_name,
+                   "customerPhone": inv.customer_phone, "total": float(inv.total_amount),
+                   "due": due, "metadata": inv.metadata or {}}
+    for ord_obj in ManufacturingOrder.objects.active().exclude(status="CANCELLED").order_by("order_date", "id"):
+        if ord_obj.pk in billed_order_ids:
+            continue
+        due = max(0.0, float(ord_obj.balance_due or 0))
+        if due > 0.5:
+            yield {"kind": "ORDER", "obj": ord_obj, "id": f"order-{ord_obj.pk}",
+                   "number": f"{ord_obj.order_number} (Order)", "date": ord_obj.order_date,
+                   "customerName": ord_obj.customer_name, "customerPhone": ord_obj.customer_phone,
+                   "total": float(ord_obj.total_amount), "due": due, "metadata": ord_obj.metadata or {}}
 
 
 def customer_dues(query=None):
+    from reports.services.as_of import parse_day
+
     query = query or {}
-    today = date.today()
+    as_of_day = parse_day(query.get("asOf"))  # past day from the top-bar date, else None
+    today = as_of_day or date.today()
     cfg = dues_settings()
     by_phone, by_name = _profiles()
     rows = {}
-    for inv, due in _open_bills():
-        key = customer_key(inv.customer_name, inv.customer_phone)
-        bill_day = _parse_day(inv.invoice_date)
+    for doc in _open_bills(as_of_day):
+        key = customer_key(doc["customerName"], doc["customerPhone"])
+        bill_day = _parse_day(doc["date"])
         days = max(0, (today - bill_day).days) if bill_day else 0
-        follow = (inv.metadata or {}).get("dueFollowUp") or {}
+        follow = doc["metadata"].get("dueFollowUp") or {}
         row = rows.get(key)
         if row is None:
-            phone = _digits(inv.customer_phone)
+            phone = _digits(doc["customerPhone"])
             profile = by_phone.get(phone) if phone else None
             if profile is None:
-                same_name = by_name.get(" ".join(str(inv.customer_name or "").lower().split())) or []
+                same_name = by_name.get(" ".join(str(doc["customerName"] or "").lower().split())) or []
                 profile = same_name[0] if len(same_name) == 1 else None
             if profile is not None and len(phone) != 10:
                 phone = _digits(profile.phone)
             row = rows[key] = {
-                "key": key, "customerName": inv.customer_name or "Walk-in customer",
+                "key": key, "customerName": doc["customerName"] or "Walk-in customer",
                 "phone": phone if len(phone) == 10 else "", "email": profile.email if profile else "",
                 "customerId": str(profile.pk) if profile else "",
                 "totalDue": 0.0, "billCount": 0, "oldestDays": 0, "bills": [],
                 "promiseDate": "", "promiseNote": "", "lastReminderAt": "", "lastReminderChannel": "",
                 "reminderCount": 0,
             }
-        row["totalDue"] += float(due)
+        row["totalDue"] += float(doc["due"])
         row["billCount"] += 1
         row["oldestDays"] = max(row["oldestDays"], days)
         row["bills"].append({
-            "id": str(inv.pk), "invoiceNumber": inv.invoice_number, "date": inv.invoice_date,
-            "total": float(inv.total_amount), "due": round(float(due), 2), "days": days,
+            "id": doc["id"], "kind": doc["kind"], "invoiceNumber": doc["number"],
+            "date": doc["date"], "total": doc["total"], "due": round(float(doc["due"]), 2), "days": days,
         })
         # Follow-up notes are saved on each open bill; show the latest.
         if (follow.get("updatedAt") or "") > (row.get("_noteAt") or ""):
@@ -180,6 +230,7 @@ def customer_dues(query=None):
             "buckets": {k: round(v, 2) for k, v in buckets.items()},
         },
         "settings": cfg,
+        "asOf": as_of_day.isoformat() if as_of_day else "",
         "template": reminder_template(),
     }
 
@@ -222,16 +273,26 @@ def reminder_text(row, body=None):
 
 
 def _mark_bills(row, changes):
-    ids = [int(b["id"]) for b in row["bills"]]
+    from orders.models import ManufacturingOrder
+
+    bill_ids = [int(b["id"]) for b in row["bills"] if str(b["id"]).isdigit()]
+    order_ids = [int(str(b["id"])[6:]) for b in row["bills"] if str(b["id"]).startswith("order-") and str(b["id"])[6:].isdigit()]
     stamp = now_iso()
     with transaction.atomic():
-        for inv in TaxInvoice.objects.select_for_update().filter(pk__in=ids):
+        for inv in TaxInvoice.objects.select_for_update().filter(pk__in=bill_ids):
             meta = dict(inv.metadata or {})
             follow = dict(meta.get("dueFollowUp") or {})
             follow.update(changes(follow, stamp))
             meta["dueFollowUp"] = follow
             inv.metadata = meta
             inv.save(update_fields=["metadata", "updated_at"])
+        for ord_obj in ManufacturingOrder.objects.select_for_update().filter(pk__in=order_ids):
+            meta = dict(ord_obj.metadata or {})
+            follow = dict(meta.get("dueFollowUp") or {})
+            follow.update(changes(follow, stamp))
+            meta["dueFollowUp"] = follow
+            ord_obj.metadata = meta
+            ord_obj.save(update_fields=["metadata", "updated_at"])
 
 
 def send_reminder(data):
@@ -296,3 +357,121 @@ def save_follow_up(data):
 
     _mark_bills(row, changes)
     return _row_for(row["key"])
+
+
+def collect_payment(data):
+    """Money received against a due bill, straight from the dues list.
+
+    Same as Billing desk -> Advance (+): the bill's paid amount goes up by
+    the amount, its status becomes PARTIAL / PAID, and the money is posted
+    to the Daily Cashbook in the chosen mode.
+    """
+    from decimal import Decimal, InvalidOperation
+
+    from billing.serializers import TaxInvoiceSerializer
+    from billing.services import find_invoice
+    from core.base import make_code
+    from karigar.models import PartyLedgerEntry
+    from orders.models import ManufacturingOrder
+
+    raw_id = str(data.get("invoiceId") or data.get("invoiceNumber") or "")
+    try:
+        amount = Decimal(str(data.get("amount") or 0)).quantize(Decimal("0.01"))
+    except (InvalidOperation, ValueError):
+        amount = Decimal("0")
+    if amount <= 0:
+        raise serializers.ValidationError({"amount": "Enter the amount received."})
+    mode = str(data.get("paymentMode") or "Cash").strip() or "Cash"
+    reference = str(data.get("reference") or "").strip()
+
+    if raw_id.startswith("order-") and raw_id[6:].isdigit():
+        ord_obj = ManufacturingOrder.objects.active().filter(pk=int(raw_id[6:])).first()
+        if not ord_obj or ord_obj.status == "CANCELLED":
+            raise serializers.ValidationError({"invoiceId": "Order not found."})
+        due = Decimal(str(ord_obj.balance_due or 0))
+        if amount > due + Decimal("0.5"):
+            raise serializers.ValidationError({"amount": f"Only Rs.{due:,.2f} is due on {ord_obj.order_number}."})
+        with transaction.atomic():
+            ord_obj = ManufacturingOrder.objects.select_for_update().get(pk=ord_obj.pk)
+            payments = list(ord_obj.payments or [])
+            payments.append({"id": make_code("pay"), "amount": float(amount), "date": date.today().isoformat(),
+                             "mode": mode, "reference": reference})
+            ord_obj.payments = payments
+            ord_obj.paid_amount = Decimal(str(ord_obj.paid_amount or 0)) + amount
+            ord_obj.balance_due = max(Decimal("0.00"), Decimal(str(ord_obj.total_amount or 0)) - ord_obj.paid_amount - Decimal(str(ord_obj.old_gold_adjustment or 0)))
+            ord_obj.save(update_fields=["payments", "paid_amount", "balance_due", "updated_at"])
+            PartyLedgerEntry.objects.create(
+                voucher_no=make_code("LED"), entry_date=date.today().isoformat(), transaction_type="CREDIT",
+                amount=amount, category="ORDER_PAYMENT", party_name=ord_obj.customer_name or "Customer",
+                party_type="CUSTOMER", description=f"Payment collected for {ord_obj.order_number}",
+                order_id=str(ord_obj.pk), payment_mode=mode, notes=reference,
+            )
+        return {"invoiceNumber": ord_obj.order_number, "received": float(amount),
+                "due": float(ord_obj.balance_due), "paymentStatus": "PAID" if ord_obj.balance_due <= Decimal("0.5") else "PARTIAL"}
+
+    invoice = find_invoice(raw_id)
+    if not invoice or not invoice.is_active or is_cancelled(invoice):
+        raise serializers.ValidationError({"invoiceId": "Bill not found."})
+    due = amount_due(invoice)
+    if amount > due + Decimal("0.5"):
+        raise serializers.ValidationError({"amount": f"Only Rs.{due:,.2f} is due on {invoice.invoice_number}."})
+    payload = {"advancePaid": float(Decimal(str(invoice.paid_amount or 0)) + amount), "paymentMode": mode}
+    reference = str(data.get("reference") or "").strip()
+    if reference:
+        payload["lastPaymentReference"] = reference
+    serializer = TaxInvoiceSerializer(invoice, data=payload, partial=True)
+    serializer.is_valid(raise_exception=True)
+    with transaction.atomic():
+        updated = serializer.save()
+    left = amount_due(updated)
+    return {
+        "invoiceNumber": updated.invoice_number,
+        "received": float(amount),
+        "due": float(left),
+        "paymentStatus": updated.payment_status,
+    }
+
+
+def cheque_bounced(data):
+    """A cheque taken on a bill bounced: the money is taken back out and is due again.
+
+    The bill's paid amount goes down by the cheque amount, a reversal row
+    leaves the bank side of the cashbook, the bill shows PARTIAL / UNPAID
+    again (so it is back in Customer Dues) and the bounce is noted on the bill.
+    """
+    from decimal import Decimal, InvalidOperation
+
+    from billing import posting
+    from billing.services import find_invoice
+
+    invoice = find_invoice(str(data.get("invoiceId") or data.get("invoiceNumber") or ""))
+    if not invoice or not invoice.is_active or is_cancelled(invoice):
+        raise serializers.ValidationError({"invoiceId": "Bill not found."})
+    try:
+        amount = Decimal(str(data.get("amount") or 0)).quantize(Decimal("0.01"))
+    except (InvalidOperation, ValueError):
+        amount = Decimal("0")
+    paid = Decimal(str(invoice.paid_amount or 0))
+    if amount <= 0:
+        raise serializers.ValidationError({"amount": "Enter the cheque amount."})
+    if amount > paid:
+        raise serializers.ValidationError({"amount": f"Only Rs.{paid:,.2f} has been received on {invoice.invoice_number}."})
+    reference = str(data.get("reference") or "").strip()
+    with transaction.atomic():
+        invoice.paid_amount = paid - amount
+        total = Decimal(str(invoice.total_amount or 0))
+        invoice.payment_status = "PAID" if total > 0 and invoice.paid_amount >= total else (
+            "PARTIAL" if invoice.paid_amount > 0 else "UNPAID")
+        meta = dict(invoice.metadata or {})
+        meta["advancePaid"] = float(invoice.paid_amount)
+        meta["balanceDue"] = float(max(Decimal("0"), total - invoice.paid_amount))
+        meta["chequeBounces"] = list(meta.get("chequeBounces") or []) + [{
+            "date": date.today().isoformat(), "amount": float(amount), "reference": reference,
+            "note": str(data.get("note") or "").strip(),
+        }]
+        invoice.metadata = meta
+        invoice.save(update_fields=["paid_amount", "payment_status", "metadata", "updated_at"])
+        posting.post_receipt(invoice, -amount, mode=str(data.get("paymentMode") or "Cheque"),
+                             note=f"Cheque {reference} bounced".replace("  ", " "))
+    return {"invoiceNumber": invoice.invoice_number, "bounced": float(amount),
+            "due": float(amount_due(invoice)), "paymentStatus": invoice.payment_status}

@@ -76,6 +76,7 @@ class PartyLedgerEntrySerializer(serializers.ModelSerializer):
     diamondPieces = serializers.IntegerField(source="diamond_pieces", required=False)
     paymentMode = serializers.CharField(source="payment_mode", required=False, allow_blank=True)
     goldPurity = serializers.CharField(source="gold_purity", required=False, allow_blank=True)
+    metal = serializers.CharField(required=False, allow_blank=True)  # GOLD / SILVER
     jobCardNumber = serializers.CharField(source="job_card_number", required=False, allow_blank=True)
     designNumber = serializers.CharField(source="design_number", required=False, allow_blank=True)
     orderId = serializers.CharField(source="order_id", required=False, allow_blank=True)
@@ -96,7 +97,7 @@ class PartyLedgerEntrySerializer(serializers.ModelSerializer):
             "id", "voucherNo", "partyId", "partyName", "partyType", "date",
             "category", "transactionType", "amount", "goldWeightGrams", "netWeightGrams",
             "finishedWeightGrams", "scrapWeightGrams", "goldLossGrams",
-            "diamondCarats", "diamondPieces", "paymentMode", "goldPurity",
+            "diamondCarats", "diamondPieces", "paymentMode", "goldPurity", "metal",
             "jobCardNumber", "designNumber", "orderId", "lotId", "bhavRatePerGram",
             "makingGoldGrams", "makingRatePerGram", "makingAmount",
             "settingStoneCount", "settingRatePerStone", "settingAmount",
@@ -116,6 +117,10 @@ class PartyLedgerEntrySerializer(serializers.ModelSerializer):
         for field in ("amount", "gold_weight_grams"):
             if field in validated and float(validated[field] or 0) < 0:
                 raise serializers.ValidationError("Ledger amounts and weights cannot be negative.")
+        if "metal" in validated or "gold_purity" in validated:
+            from core.metals import metal_of_purity, norm_metal
+
+            validated["metal"] = norm_metal(validated.get("metal"), default=metal_of_purity(validated.get("gold_purity") or ""))
         if party_id and str(party_id).isdigit():
             party = PartyAccount.objects.filter(pk=int(party_id)).first()
             if party:

@@ -284,16 +284,33 @@ def record_scheme_installment(enrollment_pk, payload):
     gold_grams = (amount / gold_rate).quantize(Decimal("0.001")) if gold_rate > 0 else Decimal("0.000")
 
     next_no = enrollment.paid_months + 1
+    paid_date = data.get("paidDate") or _today_str()
+    payment_mode = data.get("paymentMode") or "Cash"
+    receipt_no = data.get("receiptNumber") or make_code("SCHRCP")
     SchemeInstallment.objects.create(
         enrollment=enrollment,
         installment_number=next_no,
-        paid_date=data.get("paidDate") or _today_str(),
+        paid_date=paid_date,
         amount=amount,
         gold_rate_per_gram=gold_rate,
         gold_grams=gold_grams,
-        payment_mode=data.get("paymentMode") or "Cash",
-        receipt_number=data.get("receiptNumber") or make_code("SCHRCP"),
+        payment_mode=payment_mode,
+        receipt_number=receipt_no,
         notes=data.get("notes") or "",
+    )
+
+    from karigar.models import PartyLedgerEntry
+    PartyLedgerEntry.objects.create(
+        voucher_no=receipt_no,
+        entry_date=str(paid_date)[:10],
+        party_name=enrollment.customer_name,
+        party_type="SAVING_SCHEME",
+        category="SCHEME_INSTALLMENT",
+        transaction_type="CREDIT",
+        amount=amount,
+        payment_mode=payment_mode,
+        description=f"Saving scheme {enrollment.enrollment_number} installment #{next_no}",
+        extra={"schemeEnrollmentId": str(enrollment.pk), "enrollmentNumber": enrollment.enrollment_number},
     )
 
     enrollment.paid_months = next_no
@@ -355,6 +372,8 @@ def compute_staff_commissions(month_prefix=None):
         bucket["totalSales"] += float(inv.total_amount or 0)
         bucket["invoiceCount"] += 1
         for it in (inv.items or []):
+            if it.get("returned"):
+                continue
             amt = float(it.get("totalAmount") or it.get("amount") or 0)
             stone_type = str(it.get("stoneType") or "").lower()
             dia_cts = float(it.get("diamondCarats") or it.get("diamondWeight") or 0)
@@ -508,6 +527,19 @@ def create_rate_booking(payload):
         payment_mode=data.get("paymentMode") or "Bank Transfer",
         notes=data.get("notes") or "",
     )
+    from karigar.models import PartyLedgerEntry
+    PartyLedgerEntry.objects.create(
+        voucher_no=booking.booking_number,
+        entry_date=str(booking.booking_date)[:10],
+        party_name=customer_name,
+        party_type="RATE_BOOKING",
+        category="RATE_BOOKING_ADVANCE",
+        transaction_type="CREDIT",
+        amount=advance,
+        payment_mode=booking.payment_mode,
+        description=f"Rate lock {booking.booking_number} ({booked_grams:.3f}g {booking.purity} @ ₹{rate}/g)",
+        extra={"rateBookingId": str(booking.pk), "bookingNumber": booking.booking_number},
+    )
     return CustomerRateBookingSerializer(booking).data
 
 
@@ -522,10 +554,27 @@ def settle_rate_booking(booking_pk, payload):
         next_status = "SETTLED"
     if booking.status == next_status:
         raise ValueError(f"Booking is already {next_status.lower()}.")
+    was_active = booking.status == "ACTIVE"
     booking.status = next_status
     if next_status == "SETTLED":
         booking.settled_invoice_id = str(data.get("invoiceNumber") or data.get("invoiceId") or "")
     booking.save(update_fields=["status", "settled_invoice_id", "updated_at"])
+    if next_status == "CANCELLED" and was_active and float(booking.advance_amount or 0) > 0:
+        from karigar.models import PartyLedgerEntry
+        refund_mode = str(data.get("refundMode") or booking.payment_mode or "Bank Transfer").strip() or "Bank Transfer"
+        refund_date = str(data.get("cancelDate") or _today_str())[:10]
+        PartyLedgerEntry.objects.create(
+            voucher_no=make_code("BRF"),
+            entry_date=refund_date,
+            party_name=booking.customer_name,
+            party_type="RATE_BOOKING",
+            category="RATE_BOOKING_REFUND",
+            transaction_type="DEBIT",
+            amount=booking.advance_amount,
+            payment_mode=refund_mode,
+            description=f"Rate lock {booking.booking_number} cancelled & refunded",
+            extra={"rateBookingId": str(booking.pk), "bookingNumber": booking.booking_number},
+        )
     return CustomerRateBookingSerializer(booking).data
 
 

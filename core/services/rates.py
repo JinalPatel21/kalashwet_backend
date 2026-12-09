@@ -54,6 +54,18 @@ def serialize_rates(record):
         "lastUpdated": record.last_updated.isoformat() if record.last_updated else now_iso(),
         **(record.extra_rates or {}),
     }
+    # Silver purities from the masters (999, 925, ...): rate per gram of each.
+    from core.metals import silver_purity_rates
+
+    try:
+        settings_data = get_settings_data() or {}
+    except Exception:  # noqa: BLE001 - no masters readable (e.g. no database): rates still serialize
+        settings_data = {}
+    data["silverRatesTyped"] = dict((record.extra_rates or {}).get("silverRates") or {})  # typed by hand
+    data["silverRates"] = silver_purity_rates(
+        {"silver": data["silver"], "silverRates": (record.extra_rates or {}).get("silverRates") or {}},
+        settings_data,
+    )
     return data
 
 
@@ -157,6 +169,21 @@ def update_manual_rates(body):
         value = number(body.get(api_key))
         if value is not None:
             setattr(record, field_name, Decimal(str(value)))
+    if isinstance(body.get("silverRates"), dict):
+        # Silver purity rates typed by hand; an empty / 0 value goes back to "fine rate x purity".
+        extra = dict(record.extra_rates or {})
+        typed = dict(extra.get("silverRates") or {})
+        for key, value in body["silverRates"].items():
+            key = str(key or "").strip().upper()
+            rate = number(value)
+            if not key:
+                continue
+            if rate and rate > 0:
+                typed[key] = rate
+            else:
+                typed.pop(key, None)
+        extra["silverRates"] = typed
+        record.extra_rates = extra
     record.source = "manual"
     record.save()
     sync_storefront_rates(record)

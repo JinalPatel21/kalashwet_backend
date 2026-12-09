@@ -232,6 +232,22 @@ def audit_summary():
     unpaid_invoices = sum(1 for inv in invoices if inv.payment_status != "PAID")
     orphan_job_cards = JobCard.objects.active().filter(order__isnull=True).count()
     rate_24k = float(get_rates_dict().get("gold24k") or 0)
+    from accounting.services.rozmel import build_rozmel_summary
+    from reports.services.ca import balance_sheet_report
+
+    roz_closing = (build_rozmel_summary(all_dates=True).get("balances") or {}).get("closing") or {}
+    bs_assets = (balance_sheet_report().get("assets") or {})
+    cash_ok = abs(max(0.0, float(roz_closing.get("cash") or 0)) - float(bs_assets.get("cashInHand") or 0)) < 0.05
+    bank_ok = abs(max(0.0, float(roz_closing.get("bank") or 0)) - float(bs_assets.get("bankBalances") or 0)) < 0.05
+    parity_ok = cash_ok and bank_ok
+
+    neg_stock = []
+    for bar in BullionStock.objects.active().filter(weight_grams__lt=0):
+        neg_stock.append(f"Bullion {bar.batch_number}: {bar.weight_grams}g")
+    for lot in DiamondLot.objects.active().filter(available_carats__lt=0):
+        neg_stock.append(f"Diamond {lot.lot_number}: {lot.available_carats}ct")
+    for piece in JewelleryStock.objects.active().filter(net_weight_grams__lt=0):
+        neg_stock.append(f"Jewellery {piece.sku}: {piece.net_weight_grams}g")
 
     checks = [
         {
@@ -266,6 +282,28 @@ def audit_summary():
             "details": f"Active 24K reference rate configured at ₹{rate_24k:,.0f}/g." if rate_24k > 0 else "Configure live 24K metal rate in Live Metal Rates Setup.",
             "detail": f"24K rate: {rate_24k}",
             "discrepancies": [],
+        },
+        {
+            "id": "rozmel_bs_parity",
+            "key": "rozmel_bs_parity",
+            "title": "Cashbook & Balance Sheet Parity",
+            "label": "Daily Rozmel cash/bank equals Balance Sheet",
+            "score": "100% PASS" if parity_ok else "WARN",
+            "status": "PASS" if parity_ok else "WARN",
+            "details": "Closing Drawer Cash and Bank Balances reconcile cleanly with the Balance Sheet." if parity_ok else "Closing Rozmel balances diverge from Balance Sheet figures.",
+            "detail": "Rozmel matches Balance Sheet" if parity_ok else "Parity mismatch",
+            "discrepancies": [],
+        },
+        {
+            "id": "stock_anomaly_check",
+            "key": "stock_anomaly_check",
+            "title": "Vault Negative Stock Guard",
+            "label": "Zero negative bullion, diamond, or jewellery balances",
+            "score": "100% PASS" if not neg_stock else "WARN",
+            "status": "PASS" if not neg_stock else "WARN",
+            "details": "All active vault stock balances are non-negative." if not neg_stock else f"{len(neg_stock)} negative stock balance(s) detected.",
+            "detail": f"{len(neg_stock)} negative stock anomalies",
+            "discrepancies": neg_stock,
         },
     ]
 
