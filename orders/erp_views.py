@@ -277,6 +277,97 @@ class ERPOrdersView(ERPAPIView):
         sync_order_advance(instance)  # its advance leaves the cashbook too
         return self.respond(message="Order deleted.")
 
+    @staticmethod
+    def _create_order_stock(instance, workflow, body, now_ts, returned_purity_label=None, ret_purity_pct=None):
+        """Create a Showroom Finished Jewellery Stock entry & StockMovement from a QC-passed order."""
+        from inventory.models import JewelleryStock, StockMovement
+        from inventory.services import material_sources
+        from orders.utils import build_invoice_items_from_order
+
+        if (workflow.get("stockData") or {}).get("stockId"):
+            return None
+        instance.status = "IN_STOCK"
+        factory_data = dict(workflow.get("factoryData") or {})
+        meta = dict(instance.metadata or {})
+        meta_specs = dict(meta.get("specs") or {})
+        materials = material_sources(
+            instance.order_number,
+            diamonds_set_carats=factory_data.get("diamondCarats"),
+        )
+        stock_purity = (
+            returned_purity_label
+            or factory_data.get("returnedPurity")
+            or meta_specs.get("purity")
+            or instance.purity
+            or factory_data.get("purity")
+            or "18K"
+        )
+        tunch_val = (
+            float(ret_purity_pct)
+            if ret_purity_pct not in (None, "")
+            else float(factory_data.get("returnedPurityPercentage") or 0)
+        )
+        built_items = build_invoice_items_from_order(instance)
+        item_info = built_items[0] if built_items else {}
+        cost_total = order_cost_breakdown(instance, include_courier=False)["total"]
+        valuation = _finite(body.get("valuation") or instance.total_amount or item_info.get("totalAmount") or 0)
+        order_image = meta.get("image") or meta.get("referenceImage") or item_info.get("image") or ""
+        dia_pcs = int(_finite(factory_data.get("diamondPieces") or item_info.get("diamondPieces") or meta_specs.get("diamondPieces") or 0))
+        stock = JewelleryStock.objects.create(
+            sku=body.get("sku") or make_code("JWL"),
+            tag_number=body.get("tagNumber") or make_code("TAG"),
+            title=instance.title or "Bespoke Jewellery",
+            category=meta_specs.get("category") or meta.get("category") or "Rings",
+            gold_purity=stock_purity,
+            gross_weight_grams=Decimal(str(_finite(factory_data.get("returnedGrossWeight") or meta_specs.get("grossWeightGrams") or 0))),
+            net_weight_grams=Decimal(str(_finite(factory_data.get("returnedGoldWeight") or meta_specs.get("netWeightGrams") or 0))),
+            diamond_carats=Decimal(str(_finite(factory_data.get("diamondCarats") or meta_specs.get("diamondCarats") or 0))),
+            diamond_pieces=dia_pcs,
+            cost_price=Decimal(str(cost_total)),
+            selling_price=Decimal(str(valuation)),
+            hallmark_number=body.get("hallmarkNumber") or "",
+            location=body.get("location") or "Main Safe Vault",
+            status="IN_STOCK",
+            extra={
+                "materialSources": materials,
+                "orderNumber": instance.order_number,
+                "orderId": str(instance.pk),
+                "customerName": instance.customer_name or "",
+                "metal": metal_of_purity(stock_purity),
+                "metalColor": meta_specs.get("color") or "Yellow Gold",
+                "ringSize": meta_specs.get("ringSize") or "Standard",
+                **({"tunch": tunch_val} if tunch_val > 0 else {}),
+                **({"image": order_image} if order_image else {}),
+                "goldValue": float(item_info.get("goldValue") or 0),
+                "diamondValue": float(item_info.get("diamondValue") or 0),
+                "makingCharges": float(item_info.get("makingCharges") or 0),
+                "diamondType": meta_specs.get("stonePreference") or "Diamond",
+            },
+        )
+        StockMovement.objects.create(
+            category="jewellery",
+            item_id=str(stock.pk),
+            sku_or_lot=stock.sku,
+            movement_type="ORDER_INWARD",
+            weight_delta=stock.net_weight_grams,
+            carats_delta=stock.diamond_carats,
+            reference_number=instance.order_number,
+            note=f"QC Passed & inwarded from {instance.order_number}",
+        )
+        inward_date, inward_ts = _stage_dates(body.get("inwardDate") or body.get("date"), now_ts)
+        workflow["stockData"] = {
+            **body,
+            "stockId": str(stock.pk),
+            "sku": stock.sku,
+            "tagNumber": stock.tag_number,
+            "location": stock.location,
+            "hallmarkNumber": stock.hallmark_number,
+            "status": "IN_STOCK",
+            "inwardDate": inward_date,
+            "inwardAt": inward_ts,
+        }
+        return stock
+
     @transaction.atomic
     def _workflow(self, request, pk, action):
         instance = find_manufacturing_order(pk)
@@ -491,7 +582,6 @@ class ERPOrdersView(ERPAPIView):
                 issued_at=issued_ts,
             )
         elif action == "receive-factory":
-            instance.status = "FACTORY_RECEIVED"
             prev_factory = dict(workflow.get("factoryData") or workflow.get("factoryIssue") or {})
             issued_wt = max(0.0, _finite(prev_factory.get("issuedGoldWeight") or 0))
             ret_wt = max(0.0, _finite(body.get("returnedGoldWeight") or 0))
@@ -634,6 +724,21 @@ class ERPOrdersView(ERPAPIView):
                     description=f"Factory receipt & QC for {instance.order_number}",
                 )
             JobCard.objects.active().filter(order=instance).update(status="COMPLETED")
+            instance.workflow = workflow
+            # Auto-inward QC-passed finished jewellery directly into Showroom Stock Vault (unless skipped).
+            if body.get("autoInward", True) is not False and ret_wt > 0:
+                inward_payload = {
+                    "location": body.get("location") or "Main Safe Vault",
+                    "hallmarkNumber": body.get("hallmarkNumber") or "",
+                    "inwardDate": received_date,
+                    "sku": body.get("sku") or "",
+                    "tagNumber": body.get("tagNumber") or "",
+                    "valuation": body.get("valuation") or 0,
+                    "notes": f"QC Passed & auto-inwarded from {karigar_name}",
+                }
+                self._create_order_stock(instance, workflow, inward_payload, now_ts, returned_purity_label, ret_purity_pct)
+            else:
+                instance.status = "FACTORY_RECEIVED"
             if instance.customer_phone or instance.customer_email:
                 try:
                     from crm.services import dispatch_notification
@@ -643,45 +748,12 @@ class ERPOrdersView(ERPAPIView):
                         "recipientContact": instance.customer_phone or instance.customer_email,
                         "triggerEvent": "ORDER_READY",
                         "reference": instance.order_number,
-                        "messageBody": f"Namaste {instance.customer_name or 'Valued Client'}, your bespoke piece for order {instance.order_number} has been received from workshop QC.",
+                        "messageBody": f"Namaste {instance.customer_name or 'Valued Client'}, your bespoke piece for order {instance.order_number} has passed QC and is ready in our showroom.",
                     })
                 except Exception:
                     pass
         elif action == "inward-stock":
-            instance.status = "IN_STOCK"
-            from inventory.models import JewelleryStock, StockMovement
-            factory_data = dict(workflow.get("factoryData") or {})
-            meta_specs = dict((instance.metadata or {}).get("specs") or {})
-            from inventory.services import material_sources
-            # Which gold batches and diamond lots this piece was made from.
-            materials = material_sources(instance.order_number,
-                                         diamonds_set_carats=factory_data.get("diamondCarats"))
-            stock_purity = factory_data.get("purity") or meta_specs.get("purity") or instance.purity or "18K"
-            stock = JewelleryStock.objects.create(
-                sku=body.get("sku") or make_code("JWL"),
-                tag_number=body.get("tagNumber") or make_code("TAG"),
-                title=instance.title or "Bespoke Jewellery",
-                category=meta_specs.get("category") or (instance.metadata or {}).get("category") or "Rings",
-                gold_purity=stock_purity,
-                gross_weight_grams=Decimal(str(_finite(factory_data.get("returnedGrossWeight") or meta_specs.get("grossWeightGrams") or 0))),
-                net_weight_grams=Decimal(str(_finite(factory_data.get("returnedGoldWeight") or meta_specs.get("netWeightGrams") or 0))),
-                diamond_carats=Decimal(str(_finite(factory_data.get("diamondCarats") or meta_specs.get("diamondCarats") or 0))),
-                # Full cost of the piece: gold & diamonds at purchase rates + karigar labour + hallmark.
-                cost_price=Decimal(str(order_cost_breakdown(instance, include_courier=False)["total"])),
-                selling_price=Decimal(str(_finite(body.get("valuation") or instance.total_amount or 0))),
-                hallmark_number=body.get("hallmarkNumber") or "",
-                location=body.get("location") or "Showroom Safe Box A",
-                status="IN_STOCK",
-                extra={"materialSources": materials, "orderNumber": instance.order_number, "metal": metal_of_purity(stock_purity)},
-            )
-            StockMovement.objects.create(
-                category="jewellery", item_id=str(stock.pk), sku_or_lot=stock.sku,
-                movement_type="ORDER_INWARD", weight_delta=stock.net_weight_grams,
-                carats_delta=stock.diamond_carats, reference_number=instance.order_number,
-                note=f"Inwarded from {instance.order_number}",
-            )
-            inward_date, inward_ts = _stage_dates(body.get("inwardDate") or body.get("date"), now_ts)
-            workflow["stockData"] = {**body, "stockId": str(stock.pk), "status": "IN_STOCK", "inwardDate": inward_date, "inwardAt": inward_ts}
+            self._create_order_stock(instance, workflow, body, now_ts)
         elif action == "deliver":
             instance.status = "DELIVERED"
             del_date, del_ts = _stage_dates(body.get("deliveryDate") or body.get("date"), now_ts)
@@ -769,9 +841,8 @@ class ERPOrdersView(ERPAPIView):
                 if TaxInvoice.objects.filter(invoice_number__iexact=requested_no).exists():
                     return self.error(f"Invoice number '{requested_no}' already exists.", 400)
                 chosen_invoice_no = requested_no
-            elif instance.order_number and not TaxInvoice.objects.filter(invoice_number__iexact=instance.order_number).exists():
-                chosen_invoice_no = instance.order_number
             else:
+                # The GST bill takes the next bill number in its own series (not the order number).
                 chosen_invoice_no = next_invoice_number()
 
             invoice = TaxInvoice.objects.create(
@@ -797,9 +868,10 @@ class ERPOrdersView(ERPAPIView):
             if stock_id.isdigit():
                 from inventory.models import JewelleryStock
                 piece = JewelleryStock.objects.active().filter(pk=int(stock_id)).first()
-                if piece and not (piece.extra or {}).get("invoiceNumber"):
+                if piece:
+                    piece.status = "SOLD"
                     piece.extra = {**(piece.extra or {}), "invoiceNumber": invoice.invoice_number}
-                    piece.save(update_fields=["extra", "updated_at"])
+                    piece.save(update_fields=["status", "extra", "updated_at"])
             instance.status = "COMPLETED_INVOICED"
             workflow["invoiceId"] = str(invoice.pk)
             workflow["invoiceNumber"] = invoice.invoice_number

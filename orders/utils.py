@@ -287,14 +287,36 @@ def build_invoice_items_from_order(instance, taxable_total=0.0):
     enriched = []
     for idx, src in enumerate(raw_items):
         it = dict(src or {})
-        purity = it.get("goldPurity") or it.get("purity") or factory_data.get("purity") or specs.get("purity") or instance.purity or "18K"
+        purity = (
+            it.get("goldPurity")
+            or it.get("purity")
+            or factory_data.get("returnedPurity")
+            or specs.get("purity")
+            or instance.purity
+            or factory_data.get("purity")
+            or "18K"
+        )
+        ret_touch = _num(
+            it.get("tunch")
+            or it.get("purityPercentage")
+            or factory_data.get("returnedPurityPercentage")
+        )
         net_wt = _num(it.get("netWeightGrams") or factory_data.get("returnedGoldWeight") or specs.get("netWeightGrams"))
         gross_wt = _num(it.get("grossWeightGrams") or factory_data.get("returnedGrossWeight") or specs.get("grossWeightGrams"))
         dia_cts = _num(it.get("diamondCarats") or factory_data.get("diamondCarats") or specs.get("diamondCarats"))
         if gross_wt <= 0 and net_wt > 0:
             gross_wt = round(net_wt + dia_cts * 0.2, 3)
 
-        gold_rate = _num(it.get("goldRatePerGram") or specs.get("goldRatePerGram")) or _purity_rate(purity, rates)
+        gold_rate = _num(it.get("goldRatePerGram") or specs.get("goldRatePerGram"))
+        if gold_rate <= 0:
+            from core.metals import SILVER, metal_of_purity
+            from inventory.services import resolve_purity_percentage
+            std_pct = _num(resolve_purity_percentage(purity) or 0)
+            base_fine = _num(rates.get("silver") if metal_of_purity(purity) == SILVER else rates.get("gold24k"))
+            if ret_touch > 0 and base_fine > 0 and (std_pct <= 0 or abs(ret_touch - std_pct) > 0.05):
+                gold_rate = round(base_fine * ret_touch / 100.0, 2)
+            else:
+                gold_rate = _purity_rate(purity, rates)
         gold_val = _num(it.get("goldValue")) or round(net_wt * gold_rate, 2)  # keep paise
 
         dia_items = factory_data.get("diamondItems") if idx == 0 else None
@@ -359,6 +381,7 @@ def build_invoice_items_from_order(instance, taxable_total=0.0):
         enriched.append({
             **it,
             "id": it.get("id") or f"item-{idx + 1}",
+            "stockId": it.get("stockId") or stock_data.get("stockId") or "",
             "designNumber": it.get("designNumber") or instance.design_number or f"DES-{idx + 1:03d}",
             "sku": it.get("sku") or stock_data.get("sku") or instance.design_number or "",
             "tagNumber": it.get("tagNumber") or stock_data.get("tagNumber") or "",
@@ -368,6 +391,7 @@ def build_invoice_items_from_order(instance, taxable_total=0.0):
             "ringSize": it.get("ringSize") or specs.get("ringSize") or "Standard",
             "hsnCode": it.get("hsnCode") or hsn_default,
             "goldPurity": purity,
+            **({"tunch": ret_touch} if ret_touch > 0 else {}),
             "grossWeightGrams": gross_wt,
             "netWeightGrams": net_wt,
             "goldRatePerGram": gold_rate,

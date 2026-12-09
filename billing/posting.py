@@ -91,6 +91,19 @@ def sync_sold_stock(invoice):
             movement_type="SALE", weight_delta=-piece.net_weight_grams, carats_delta=-piece.diamond_carats,
             reference_number=number, note=f"Sold on bill {number}",
         )
+        linked_order_id = str((piece.extra or {}).get("orderId") or invoice.order_id or "")
+        if linked_order_id.isdigit():
+            from orders.models import ManufacturingOrder
+            ord_obj = ManufacturingOrder.objects.active().filter(pk=int(linked_order_id)).first()
+            if ord_obj:
+                wf = dict(ord_obj.workflow or {})
+                if not wf.get("invoiceId"):
+                    wf["invoiceId"] = str(invoice.pk)
+                    wf["invoiceNumber"] = number
+                    wf["invoicedAt"] = date.today().isoformat()
+                    ord_obj.workflow = wf
+                    ord_obj.status = "COMPLETED_INVOICED"
+                    ord_obj.save(update_fields=["status", "workflow", "updated_at"])
 
     # Pieces this bill sold earlier but no longer carries.
     for piece in JewelleryStock.objects.active().select_for_update().filter(

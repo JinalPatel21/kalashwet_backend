@@ -18,7 +18,9 @@ def make_code(prefix):
     try:
         from core.services.sequences import next_document_code
         return next_document_code(prefix)
-    except Exception:
+    except Exception as exc:  # noqa: BLE001 - numbering must never block a save
+        import logging
+        logging.getLogger(__name__).warning("Short number for %s not issued (%s); using a long one.", prefix, exc)
         return f"{prefix}-{int(time() * 1000)}-{uuid4().hex[:6]}"
 
 

@@ -1,5 +1,5 @@
 from datetime import date
-from uuid import uuid4
+from core.base import make_code
 from rest_framework import serializers
 
 from karigar.models import PartyAccount, PartyLedgerEntry, UpadEntry
@@ -130,7 +130,8 @@ class PartyLedgerEntrySerializer(serializers.ModelSerializer):
         return validated
 
     def create(self, validated_data):
-        validated_data.setdefault("voucher_no", f"VOUCH-{uuid4().hex[:8].upper()}")
+        if not validated_data.get("voucher_no"):
+            validated_data["voucher_no"] = make_code("VOUCH")
         validated_data.setdefault("entry_date", date.today().isoformat())
         validated_data.setdefault("payment_mode", "Cash")
         validated_data.setdefault("description", "Ledger entry")
@@ -188,7 +189,8 @@ class UpadEntrySerializer(serializers.ModelSerializer):
         return validated
 
     def create(self, validated_data):
-        validated_data.setdefault("voucher_no", f"UPD-{uuid4().hex[:8].upper()}")
+        if not validated_data.get("voucher_no"):
+            validated_data["voucher_no"] = make_code("UPD")
         validated_data.setdefault("entry_date", date.today().isoformat())
         validated_data.setdefault("upad_type", "PARTNER_DRAWINGS")
         validated_data.setdefault("payment_mode", "Cash")

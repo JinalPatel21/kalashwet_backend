@@ -1,9 +1,9 @@
 from datetime import date, timedelta
 from decimal import Decimal
-from uuid import uuid4
 from rest_framework import serializers
 
 from accounting.models import BusinessLoan, Expense, OldGoldVoucher, PartnerTransaction
+from core.base import make_code
 from core.services.partners_helper import DEFAULT_PARTNER_CONFIG
 
 
@@ -217,7 +217,8 @@ class PartnerTransactionSerializer(serializers.ModelSerializer):
         validated_data.setdefault("tx_date", date.today().isoformat())
         validated_data.setdefault("status", "HELD")
         extra = dict(validated_data.get("extra") or {})
-        extra.setdefault("voucherNo", f"PTX-{uuid4().hex[:6].upper()}")
+        if not extra.get("voucherNo"):
+            extra["voucherNo"] = make_code("PTX")
         validated_data["extra"] = extra
         return super().create(validated_data)
 
@@ -252,7 +253,7 @@ class RozmelEntrySerializer(serializers.Serializer):
             raise serializers.ValidationError({"entryType": "Entry type must be AAVAK or JAVAK."})
         is_credit = entry_type == "AAVAK"
         return {
-            "voucher_no": raw.get("voucherNo") or f"ROZ-{uuid4().hex[:8].upper()}",
+            "voucher_no": raw.get("voucherNo") or make_code("ROZ"),
             "entry_date": raw.get("date") or date.today().isoformat(),
             "party_name": raw.get("accountName") or raw.get("partyName") or "Cash Account",
             "party_type": "CASHBOOK",

@@ -1,9 +1,8 @@
-from time import time
 from django.db import transaction
 from django.db.models import Q, Sum
 from django.utils import timezone
 
-from core.base import now_iso
+from core.base import make_code, now_iso
 from core.services.rates import get_rates_dict
 from core.services.settings import get_settings_data
 from inventory.models import BullionStock, DiamondLot, InventoryCountSession, JewelleryStock
@@ -64,7 +63,7 @@ def active_session(session_code=None):
 def start_inventory_count():
     InventoryCountSession.objects.active().filter(status="active").update(status="paused")
     session = InventoryCountSession.objects.create(
-        session_code=f"STOCKTAKE-{int(time() * 1000)}",
+        session_code=make_code("STK"),
         status="active",
         counted_items=[],
         scans=[],
