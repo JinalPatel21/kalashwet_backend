@@ -102,7 +102,7 @@ def check_update_allowed(invoice, validated_data):
     for field in ("total_amount", "gst_amount", "taxable_amount"):
         if field in validated_data and _money(validated_data[field]) != _money(getattr(invoice, field)):
             changed.append(field)
-    for field in ("invoice_date", "customer_name", "customer_gstin"):
+    for field in ("invoice_number", "invoice_date", "customer_name", "customer_gstin"):
         if field in validated_data and str(validated_data[field] or "") != str(getattr(invoice, field) or ""):
             changed.append(field)
     if not changed:

@@ -15,7 +15,11 @@ def now_iso():
 
 
 def make_code(prefix):
-    return f"{prefix}-{int(time() * 1000)}-{uuid4().hex[:6]}"
+    try:
+        from core.services.sequences import next_document_code
+        return next_document_code(prefix)
+    except Exception:
+        return f"{prefix}-{int(time() * 1000)}-{uuid4().hex[:6]}"
 
 
 def MoneyField(**kwargs):

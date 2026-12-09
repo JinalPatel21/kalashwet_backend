@@ -539,12 +539,9 @@ class ERPOrdersView(ERPAPIView):
             unused_fine_wt = unused_wt * unused_eff_pct / 100.0
             total_back_fine_wt = ret_fine_wt + scrap_fine_wt + unused_fine_wt
             same_purity = (
-                conversion_mode == "CONVERT_TO_BATCH"
-                or (
-                    abs(effective_issued_pct - float(ret_purity_pct)) <= 0.1
-                    and abs(effective_issued_pct - scrap_eff_pct) <= 0.1
-                    and abs(effective_issued_pct - unused_eff_pct) <= 0.1
-                )
+                abs(effective_issued_pct - float(ret_purity_pct)) <= 0.05
+                and abs(effective_issued_pct - scrap_eff_pct) <= 0.05
+                and abs(effective_issued_pct - unused_eff_pct) <= 0.05
             )
             if issued_wt > 0:
                 if same_purity and ret_wt + scrap_wt + unused_wt > issued_wt * 1.1 + 0.001:
@@ -623,6 +620,7 @@ class ERPOrdersView(ERPAPIView):
                         "rawUnusedGrams": round(unused_wt, 3),
                         "finishedPurity": returned_purity_label,
                         "finishedPurityPercentage": float(ret_purity_pct),
+                        "goldMakingRatePerGram": round(_finite(body.get("goldMakingRatePerGram") or 0), 2),
                         "unusedDiamondCarats": float(unused_dia_cts),
                         "diamondsSetCarats": round(ret_dia_cts, 3),
                         "scrapPurityPercentage": float(scrap_batch.purity_percentage) if scrap_batch else None,
@@ -660,7 +658,7 @@ class ERPOrdersView(ERPAPIView):
                                          diamonds_set_carats=factory_data.get("diamondCarats"))
             stock_purity = factory_data.get("purity") or meta_specs.get("purity") or instance.purity or "18K"
             stock = JewelleryStock.objects.create(
-                sku=body.get("sku") or make_code("KW"),
+                sku=body.get("sku") or make_code("JWL"),
                 tag_number=body.get("tagNumber") or make_code("TAG"),
                 title=instance.title or "Bespoke Jewellery",
                 category=meta_specs.get("category") or (instance.metadata or {}).get("category") or "Rings",
@@ -766,8 +764,18 @@ class ERPOrdersView(ERPAPIView):
                 "balanceDue": round(max(0.0, total_val - settled_amt), 2),
             }, split)
 
+            requested_no = str(body.get("invoiceNumber") or body.get("billNo") or "").strip()
+            if requested_no:
+                if TaxInvoice.objects.filter(invoice_number__iexact=requested_no).exists():
+                    return self.error(f"Invoice number '{requested_no}' already exists.", 400)
+                chosen_invoice_no = requested_no
+            elif instance.order_number and not TaxInvoice.objects.filter(invoice_number__iexact=instance.order_number).exists():
+                chosen_invoice_no = instance.order_number
+            else:
+                chosen_invoice_no = next_invoice_number()
+
             invoice = TaxInvoice.objects.create(
-                invoice_number=next_invoice_number(),
+                invoice_number=chosen_invoice_no,
                 invoice_date=invoice_date_str,
                 status=pay_status,
                 payment_status=pay_status,
@@ -785,6 +793,13 @@ class ERPOrdersView(ERPAPIView):
                 paid_amount=Decimal(str(settled_amt)),
                 metadata=inv_meta,
             )
+            stock_id = str((workflow.get("stockData") or {}).get("stockId") or "")
+            if stock_id.isdigit():
+                from inventory.models import JewelleryStock
+                piece = JewelleryStock.objects.active().filter(pk=int(stock_id)).first()
+                if piece and not (piece.extra or {}).get("invoiceNumber"):
+                    piece.extra = {**(piece.extra or {}), "invoiceNumber": invoice.invoice_number}
+                    piece.save(update_fields=["extra", "updated_at"])
             instance.status = "COMPLETED_INVOICED"
             workflow["invoiceId"] = str(invoice.pk)
             workflow["invoiceNumber"] = invoice.invoice_number

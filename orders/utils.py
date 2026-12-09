@@ -359,7 +359,7 @@ def build_invoice_items_from_order(instance, taxable_total=0.0):
         enriched.append({
             **it,
             "id": it.get("id") or f"item-{idx + 1}",
-            "designNumber": it.get("designNumber") or instance.design_number or f"KS-{idx + 1}",
+            "designNumber": it.get("designNumber") or instance.design_number or f"DES-{idx + 1:03d}",
             "sku": it.get("sku") or stock_data.get("sku") or instance.design_number or "",
             "tagNumber": it.get("tagNumber") or stock_data.get("tagNumber") or "",
             "description": it.get("description") or it.get("title") or instance.title or "Custom Fine Jewellery",

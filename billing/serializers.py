@@ -15,7 +15,7 @@ def _num(val):
 
 
 class TaxInvoiceSerializer(serializers.ModelSerializer):
-    invoiceNumber = serializers.CharField(source="invoice_number", required=False)
+    invoiceNumber = serializers.CharField(source="invoice_number", required=False, allow_blank=True)
     orderId = serializers.SerializerMethodField()
     orderNumber = serializers.CharField(source="order_number", required=False, allow_blank=True)
     customerName = serializers.CharField(source="customer_name", required=False, allow_blank=True)
@@ -195,9 +195,14 @@ class TaxInvoiceSerializer(serializers.ModelSerializer):
 
         cust_pan = str(meta.get("customerPan") or (meta.get("customer") or {}).get("panNumber") or "").strip()
 
-        # GST invoices need a consecutive serial per financial year, so the
-        # server always assigns it; a client-sent number is ignored.
-        validated_data["invoice_number"] = next_invoice_number()
+        # Default to consecutive serial unless the caller sent a custom / order invoice number.
+        custom_no = str(validated_data.get("invoice_number") or "").strip()
+        if custom_no:
+            if TaxInvoice.objects.filter(invoice_number__iexact=custom_no).exists():
+                raise serializers.ValidationError({"invoiceNumber": f"Invoice number '{custom_no}' already exists."})
+            validated_data["invoice_number"] = custom_no
+        else:
+            validated_data["invoice_number"] = next_invoice_number()
         validated_data.setdefault("invoice_date", date.today().isoformat())
         computed_status = "PAID" if total > 0 and paid >= total else ("PARTIAL" if paid > 0 else "UNPAID")
         validated_data.setdefault("payment_status", computed_status)
@@ -331,8 +336,16 @@ class TaxInvoiceSerializer(serializers.ModelSerializer):
     def update(self, instance, validated_data):
         from billing import lifecycle
 
-        # A GST invoice's serial is fixed once issued.
-        validated_data.pop("invoice_number", None)
+        old_no = instance.invoice_number
+        new_no = str(validated_data.get("invoice_number") or "").strip()
+        if not new_no:
+            validated_data.pop("invoice_number", None)
+        elif new_no != old_no:
+            if TaxInvoice.objects.exclude(pk=instance.pk).filter(invoice_number__iexact=new_no).exists():
+                raise serializers.ValidationError({"invoiceNumber": f"Invoice number '{new_no}' is already in use."})
+            validated_data["invoice_number"] = new_no
+        else:
+            validated_data.pop("invoice_number", None)
         lifecycle.check_update_allowed(instance, validated_data)
         from billing import posting
 
@@ -366,6 +379,22 @@ class TaxInvoiceSerializer(serializers.ModelSerializer):
         old_paid = Decimal(str(instance.paid_amount or 0))
         with transaction.atomic():
             invoice = super().update(instance, validated_data)
+            if invoice.invoice_number != old_no:
+                from inventory.models import JewelleryStock
+                from orders.models import ManufacturingOrder
+                for piece in JewelleryStock.objects.filter(extra__invoiceNumber=old_no):
+                    piece.extra = {**(piece.extra or {}), "invoiceNumber": invoice.invoice_number}
+                    piece.save(update_fields=["extra", "updated_at"])
+                if invoice.order_id:
+                    ord_obj = ManufacturingOrder.objects.filter(pk=invoice.order_id).first()
+                    if ord_obj and isinstance(ord_obj.workflow, dict) and ord_obj.workflow.get("invoiceId") == str(invoice.pk):
+                        wf = dict(ord_obj.workflow)
+                        wf["invoiceNumber"] = invoice.invoice_number
+                        ord_obj.workflow = wf
+                        ord_obj.save(update_fields=["workflow", "updated_at"])
+                if "items" not in validated_data:
+                    # Backfill invoiceNumber on linked delivered order stock items if previously empty.
+                    posting.sync_sold_stock(invoice)
             if "items" in validated_data:
                 posting.sync_sold_stock(invoice)
             change = Decimal(str(invoice.paid_amount or 0)) - old_paid

@@ -61,12 +61,23 @@ def sync_sold_stock(invoice):
     number = invoice.invoice_number
     on_bill = _pieces_on_bill(invoice) if invoice.is_active else []
     keep = {p.pk for p in on_bill}
+    order_stock_id = ""
+    if invoice.order_id:
+        from orders.models import ManufacturingOrder
+        ord_obj = ManufacturingOrder.objects.filter(pk=invoice.order_id).only("workflow").first()
+        if ord_obj and isinstance(ord_obj.workflow, dict):
+            order_stock_id = str((ord_obj.workflow.get("stockData") or {}).get("stockId") or "")
 
     for piece in on_bill:
-        if piece.status in SOLD_STATES and _sold_on(piece) == number:
+        sold_ref = _sold_on(piece)
+        if piece.status in SOLD_STATES and sold_ref == number:
+            continue
+        if piece.status in SOLD_STATES and not sold_ref and order_stock_id and str(piece.pk) == order_stock_id:
+            piece.extra = {**(piece.extra or {}), "invoiceNumber": number}
+            piece.save(update_fields=["extra", "updated_at"])
             continue
         if piece.status in SOLD_STATES or piece.status == "EXHAUSTED":
-            other = _sold_on(piece)
+            other = sold_ref
             raise serializers.ValidationError({
                 "items": f"{piece.tag_number or piece.sku or 'This piece'} is already sold"
                          + (f" on bill {other}." if other else ".")

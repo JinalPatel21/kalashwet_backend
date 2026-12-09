@@ -18,6 +18,7 @@ class _ExtraMixin:
 
 
 class JewelleryStockSerializer(_ExtraMixin, serializers.ModelSerializer):
+    sku = serializers.CharField(required=False, allow_blank=True)
     tagNumber = serializers.CharField(source="tag_number", required=False, allow_blank=True)
     goldPurity = serializers.CharField(source="gold_purity", required=False, allow_blank=True)
     grossWeightGrams = serializers.DecimalField(source="gross_weight_grams", max_digits=10, decimal_places=3, required=False)
@@ -48,6 +49,14 @@ class JewelleryStockSerializer(_ExtraMixin, serializers.ModelSerializer):
         if extra:
             validated["extra"] = extra
         return validated
+
+    def create(self, validated_data):
+        from core.base import make_code
+        if not str(validated_data.get("sku") or "").strip():
+            validated_data["sku"] = make_code("JWL")
+        if not str(validated_data.get("tag_number") or "").strip():
+            validated_data["tag_number"] = make_code("TAG")
+        return super().create(validated_data)
 
     def update(self, instance, validated_data):
         validated_data["extra"] = {**(instance.extra or {}), **(validated_data.pop("extra", {}) or {})}
@@ -114,8 +123,20 @@ class BullionStockSerializer(_ExtraMixin, serializers.ModelSerializer):
         return validated
 
     def create(self, validated_data):
+        from core.base import make_code
+        if not str(validated_data.get("batch_number") or "").strip():
+            is_silver = str(validated_data.get("metal") or "").upper() == "SILVER"
+            validated_data["batch_number"] = make_code("SLV" if is_silver else "BULL")
         if "weight_grams" in validated_data and "fine_weight_grams" not in validated_data:
             validated_data["fine_weight_grams"] = validated_data["weight_grams"]
+        return super().create(validated_data)
+
+    def create(self, validated_data):
+        from core.base import make_code
+        if not str(validated_data.get("sku") or "").strip():
+            validated_data["sku"] = make_code("JWL")
+        if not str(validated_data.get("tag_number") or "").strip():
+            validated_data["tag_number"] = make_code("TAG")
         return super().create(validated_data)
 
     def update(self, instance, validated_data):
@@ -170,10 +191,21 @@ class DiamondLotSerializer(_ExtraMixin, serializers.ModelSerializer):
         return validated
 
     def create(self, validated_data):
+        from core.base import make_code
+        if not str(validated_data.get("lot_number") or "").strip():
+            validated_data["lot_number"] = make_code("DIA")
         if "total_carats" in validated_data and "available_carats" not in validated_data:
             validated_data["available_carats"] = validated_data["total_carats"]
         if "total_pieces" in validated_data and "available_pieces" not in validated_data:
             validated_data["available_pieces"] = validated_data["total_pieces"]
+        return super().create(validated_data)
+
+    def create(self, validated_data):
+        from core.base import make_code
+        if not str(validated_data.get("sku") or "").strip():
+            validated_data["sku"] = make_code("JWL")
+        if not str(validated_data.get("tag_number") or "").strip():
+            validated_data["tag_number"] = make_code("TAG")
         return super().create(validated_data)
 
     def update(self, instance, validated_data):

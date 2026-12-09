@@ -351,6 +351,9 @@ def tax_amount(key, settings_data=None):
 
 
 def _apply_dynamic_defaults(data):
+    company = data.setdefault("company", {})
+    if not str(company.get("shortCode") or "").strip():
+        company["shortCode"] = "KW"
     tax = data.setdefault("tax", {})
     for key, default_val in DEFAULT_TAX_VALUES.items():
         if tax.get(key) in (None, ""):
@@ -358,7 +361,7 @@ def _apply_dynamic_defaults(data):
     for section, defaults_map in DEFAULT_DYNAMIC_BRANCHES.items():
         branch = data.setdefault(section, {})
         for key, default_val in defaults_map.items():
-            if not branch.get(key):
+            if key not in branch or branch[key] is None:
                 branch[key] = deepcopy(default_val)
     # A metal with no purity saved (e.g. silver on an older setup) gets its starting
     # masters, so silver screens always have purities to pick from.

@@ -86,7 +86,9 @@ class DesignSerializer(serializers.ModelSerializer):
                 }
 
     def create(self, validated_data):
-        validated_data.setdefault("design_number", f"KS-{uuid4().hex[:6].upper()}")
+        from core.base import make_code
+        if not str(validated_data.get("design_number") or "").strip():
+            validated_data["design_number"] = make_code("DES")
         self._apply_uploads(validated_data)
         return super().create(validated_data)
 
