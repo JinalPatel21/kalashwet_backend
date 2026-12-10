@@ -195,8 +195,14 @@ class TaxInvoiceSerializer(serializers.ModelSerializer):
 
         cust_pan = str(meta.get("customerPan") or (meta.get("customer") or {}).get("panNumber") or "").strip()
 
-        # Default to consecutive serial unless the caller sent a custom / order invoice number.
+        # The next GST serial, unless the user typed their own bill number.
+        # An order number is never used as a bill number (it would break the GST series).
         custom_no = str(validated_data.get("invoice_number") or "").strip()
+        if custom_no:
+            from orders.models import ManufacturingOrder
+
+            if custom_no.upper() == str(validated_data.get("order_number") or "").strip().upper() or                     ManufacturingOrder.objects.filter(order_number__iexact=custom_no).exists():
+                custom_no = ""
         if custom_no:
             if TaxInvoice.objects.filter(invoice_number__iexact=custom_no).exists():
                 raise serializers.ValidationError({"invoiceNumber": f"Invoice number '{custom_no}' already exists."})
@@ -336,16 +342,11 @@ class TaxInvoiceSerializer(serializers.ModelSerializer):
     def update(self, instance, validated_data):
         from billing import lifecycle
 
+        # A GST bill's number is fixed once issued (the series must have no gaps or changes).
         old_no = instance.invoice_number
-        new_no = str(validated_data.get("invoice_number") or "").strip()
-        if not new_no:
-            validated_data.pop("invoice_number", None)
-        elif new_no != old_no:
-            if TaxInvoice.objects.exclude(pk=instance.pk).filter(invoice_number__iexact=new_no).exists():
-                raise serializers.ValidationError({"invoiceNumber": f"Invoice number '{new_no}' is already in use."})
-            validated_data["invoice_number"] = new_no
-        else:
-            validated_data.pop("invoice_number", None)
+        new_no = str(validated_data.pop("invoice_number", "") or "").strip()
+        if new_no and new_no.upper() != str(old_no or "").upper():
+            raise serializers.ValidationError({"invoiceNumber": f"Bill number {old_no} can't be changed once the bill is saved."})
         lifecycle.check_update_allowed(instance, validated_data)
         from billing import posting
 

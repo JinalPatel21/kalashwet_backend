@@ -12,6 +12,7 @@ ca_urlpatterns = [
     path("stock-register", CAView.as_view(action="stock_register"), name="ca-stock-register"),
     path("profit-loss", CAView.as_view(action="profit_loss"), name="ca-profit-loss"),
     path("ageing", CAView.as_view(action="ageing"), name="ca-ageing"),
+    path("stock-ageing", CAView.as_view(action="stock_ageing"), name="ca-stock-ageing"),
     path("balance-sheet", CAView.as_view(action="balance_sheet"), name="ca-balance-sheet"),
     path("cash-flow", CAView.as_view(action="cash_flow"), name="ca-cash-flow"),
 ]

@@ -837,6 +837,8 @@ class ERPOrdersView(ERPAPIView):
             }, split)
 
             requested_no = str(body.get("invoiceNumber") or body.get("billNo") or "").strip()
+            if requested_no and ManufacturingOrder.objects.filter(order_number__iexact=requested_no).exists():
+                requested_no = ""  # an order number is never a bill number
             if requested_no:
                 if TaxInvoice.objects.filter(invoice_number__iexact=requested_no).exists():
                     return self.error(f"Invoice number '{requested_no}' already exists.", 400)
@@ -865,13 +867,19 @@ class ERPOrdersView(ERPAPIView):
                 metadata=inv_meta,
             )
             stock_id = str((workflow.get("stockData") or {}).get("stockId") or "")
+            if stock_id.isdigit() and not any(str((ln or {}).get("stockId") or "") == stock_id for ln in invoice.items or []):
+                # The order's showroom piece goes on the bill so it is sold with it.
+                lines = list(invoice.items or [])
+                if lines:
+                    lines[0] = {**lines[0], "stockId": stock_id}
+                    invoice.items = lines
+                    invoice.save(update_fields=["items", "updated_at"])
             if stock_id.isdigit():
-                from inventory.models import JewelleryStock
-                piece = JewelleryStock.objects.active().filter(pk=int(stock_id)).first()
-                if piece:
-                    piece.status = "SOLD"
-                    piece.extra = {**(piece.extra or {}), "invoiceNumber": invoice.invoice_number}
-                    piece.save(update_fields=["status", "extra", "updated_at"])
+                from billing import posting
+
+                # Same as any bill: piece SOLD with a SALE stock movement; refused if
+                # it was already sold on another bill.
+                posting.sync_sold_stock(invoice)
             instance.status = "COMPLETED_INVOICED"
             workflow["invoiceId"] = str(invoice.pk)
             workflow["invoiceNumber"] = invoice.invoice_number

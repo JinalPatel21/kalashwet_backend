@@ -2,6 +2,18 @@ from rest_framework import serializers
 from inventory.models import BullionStock, DiamondLot, InventoryCountSession, JewelleryStock
 
 
+def _refuse_duplicate(serializer, model, field, value, label):
+    """Two active stock items may not share a tag / SKU / batch / lot number."""
+    value = str(value or "").strip()
+    if not value:
+        return
+    qs = model.objects.active().filter(**{f"{field}__iexact": value})
+    if serializer.instance is not None:
+        qs = qs.exclude(pk=serializer.instance.pk)
+    if qs.exists():
+        raise serializers.ValidationError({field: f"{label} {value} is already used by another item."})
+
+
 class _ExtraMixin:
     def _split_extra(self, data, known_fields):
         raw = dict(data.items()) if hasattr(data, "items") else dict(data)
@@ -49,6 +61,15 @@ class JewelleryStockSerializer(_ExtraMixin, serializers.ModelSerializer):
         if extra:
             validated["extra"] = extra
         return validated
+
+    def validate(self, attrs):
+        attrs = super().validate(attrs)
+        model = self.Meta.model
+        if "sku" in attrs:
+            _refuse_duplicate(self, model, "sku", attrs["sku"], "SKU")
+        if "tag_number" in attrs:
+            _refuse_duplicate(self, model, "tag_number", attrs["tag_number"], "Tag")
+        return attrs
 
     def create(self, validated_data):
         from core.base import make_code
@@ -122,6 +143,13 @@ class BullionStockSerializer(_ExtraMixin, serializers.ModelSerializer):
                 validated["extra"] = {**(getattr(self.instance, "extra", None) or {}), **extra, **info}
         return validated
 
+    def validate(self, attrs):
+        attrs = super().validate(attrs)
+        model = self.Meta.model
+        if "batch_number" in attrs:
+            _refuse_duplicate(self, model, "batch_number", attrs["batch_number"], "Batch number")
+        return attrs
+
     def create(self, validated_data):
         from core.base import make_code
         if not str(validated_data.get("batch_number") or "").strip():
@@ -129,14 +157,6 @@ class BullionStockSerializer(_ExtraMixin, serializers.ModelSerializer):
             validated_data["batch_number"] = make_code("SLV" if is_silver else "BULL")
         if "weight_grams" in validated_data and "fine_weight_grams" not in validated_data:
             validated_data["fine_weight_grams"] = validated_data["weight_grams"]
-        return super().create(validated_data)
-
-    def create(self, validated_data):
-        from core.base import make_code
-        if not str(validated_data.get("sku") or "").strip():
-            validated_data["sku"] = make_code("JWL")
-        if not str(validated_data.get("tag_number") or "").strip():
-            validated_data["tag_number"] = make_code("TAG")
         return super().create(validated_data)
 
     def update(self, instance, validated_data):
@@ -190,6 +210,13 @@ class DiamondLotSerializer(_ExtraMixin, serializers.ModelSerializer):
             validated["extra"] = extra
         return validated
 
+    def validate(self, attrs):
+        attrs = super().validate(attrs)
+        model = self.Meta.model
+        if "lot_number" in attrs:
+            _refuse_duplicate(self, model, "lot_number", attrs["lot_number"], "Lot number")
+        return attrs
+
     def create(self, validated_data):
         from core.base import make_code
         if not str(validated_data.get("lot_number") or "").strip():
@@ -198,14 +225,6 @@ class DiamondLotSerializer(_ExtraMixin, serializers.ModelSerializer):
             validated_data["available_carats"] = validated_data["total_carats"]
         if "total_pieces" in validated_data and "available_pieces" not in validated_data:
             validated_data["available_pieces"] = validated_data["total_pieces"]
-        return super().create(validated_data)
-
-    def create(self, validated_data):
-        from core.base import make_code
-        if not str(validated_data.get("sku") or "").strip():
-            validated_data["sku"] = make_code("JWL")
-        if not str(validated_data.get("tag_number") or "").strip():
-            validated_data["tag_number"] = make_code("TAG")
         return super().create(validated_data)
 
     def update(self, instance, validated_data):

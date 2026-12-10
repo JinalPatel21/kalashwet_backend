@@ -11,6 +11,7 @@ from reports.services.ca import (
 )
 from reports.services.dashboard import build_dashboard_summary
 from reports.services.profit_loss import build_profit_loss
+from reports.services.stock_ageing import stock_ageing_report
 
 
 class DashboardView(ERPAPIView):
@@ -36,6 +37,7 @@ class CAView(ERPAPIView):
             "ageing": ageing_report,
             "balance_sheet": balance_sheet_report,
             "cash_flow": cash_flow_report,
+            "stock_ageing": stock_ageing_report,
         }
         handler = handlers.get(self.action, ca_overview)
         return self.respond(handler(request.query_params))

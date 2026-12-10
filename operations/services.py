@@ -6,6 +6,16 @@ from accounting.models import Expense
 from billing.models import TaxInvoice
 from core.base import make_code, now_iso
 from core.metals import market_discount_extra
+
+
+def _free_code(model, field, value, label):
+    """A typed stock code, refused when another active item already uses it."""
+    from rest_framework import serializers as drf_serializers
+
+    value = str(value or "").strip()
+    if value and model.objects.active().filter(**{f"{field}__iexact": value}).exists():
+        raise drf_serializers.ValidationError({field: f"{label} {value} is already used by another item."})
+    return value
 from inventory.models import BullionStock, DiamondLot, JewelleryStock, StockMovement
 from inventory.serializers import JewelleryStockSerializer
 from karigar.models import PartyAccount, PartyLedgerEntry
@@ -303,7 +313,7 @@ def _create_purchase_stock_items(receipt, items):
         if item_cat in ("bullion", "gold", "silver"):
             is_silver = _is_silver_line({**raw, "category": item_cat})
             stock = BullionStock.objects.create(
-                batch_number=raw.get("batchNumber") or raw.get("batch_number") or make_code("SLV" if is_silver else "BULL"),
+                batch_number=_free_code(BullionStock, "batch_number", raw.get("batchNumber") or raw.get("batch_number"), "Batch number") or make_code("SLV" if is_silver else "BULL"),
                 barcode=raw.get("barcode") or "",
                 metal="SILVER" if is_silver else "GOLD",
                 metal_type=raw.get("metalType") or raw.get("metal_type") or ("999 Silver Bullion" if is_silver else "24K Gold Bullion"),
@@ -338,7 +348,7 @@ def _create_purchase_stock_items(receipt, items):
             carats = _to_dec(raw.get("totalCarats") or raw.get("total_carats") or raw.get("carats") or 0)
             pieces = int(_to_float(raw.get("totalPieces") or raw.get("total_pieces") or raw.get("pieces") or 0))
             stock = DiamondLot.objects.create(
-                lot_number=raw.get("lotNumber") or raw.get("lot_number") or make_code("DIA"),
+                lot_number=_free_code(DiamondLot, "lot_number", raw.get("lotNumber") or raw.get("lot_number"), "Lot number") or make_code("DIA"),
                 barcode=raw.get("barcode") or "",
                 classification=raw.get("classification") or "Lab Grown CVD",
                 shape=raw.get("shape") or "Round",
@@ -367,8 +377,8 @@ def _create_purchase_stock_items(receipt, items):
             created_ids.append(str(stock.pk))
         else:
             stock = JewelleryStock.objects.create(
-                sku=raw.get("sku") or make_code("JWL"),
-                tag_number=raw.get("tagNumber") or raw.get("tag_number") or "",
+                sku=_free_code(JewelleryStock, "sku", raw.get("sku"), "SKU") or make_code("JWL"),
+                tag_number=_free_code(JewelleryStock, "tag_number", raw.get("tagNumber") or raw.get("tag_number"), "Tag") or make_code("TAG"),
                 barcode=raw.get("barcode") or "",
                 title=raw.get("title") or raw.get("name") or "Purchased Jewellery",
                 category=raw.get("jewelleryCategory") or raw.get("subCategory") or "Rings",

@@ -152,3 +152,20 @@ class StoneAssortmentLog(ActiveModel):
 
     class Meta:
         ordering = ["-id"]
+
+
+# ---- stock codes: keep the server's number counters past every saved code ----
+from django.db.models.signals import post_save  # noqa: E402
+from django.dispatch import receiver  # noqa: E402
+
+_CODE_FIELDS = {"JewelleryStock": ("sku", "tag_number"), "BullionStock": ("batch_number",), "DiamondLot": ("lot_number",)}
+
+
+@receiver(post_save, sender=JewelleryStock)
+@receiver(post_save, sender=BullionStock)
+@receiver(post_save, sender=DiamondLot)
+def _note_stock_codes(sender, instance, **kwargs):
+    from core.services.sequences import note_used_code
+
+    for field in _CODE_FIELDS.get(sender.__name__, ()):
+        note_used_code(getattr(instance, field, ""))

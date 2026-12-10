@@ -41,6 +41,12 @@ class PartyAccountSerializer(serializers.ModelSerializer):
         ):
             if field in validated and float(validated[field] or 0) < 0:
                 raise serializers.ValidationError({field: "Value cannot be negative."})
+        if "labourRates" in extra:
+            from karigar.services.labour import clean_labour_rates
+            rates, error = clean_labour_rates(extra["labourRates"])
+            if error:
+                raise serializers.ValidationError({"labourRates": error})
+            extra["labourRates"] = rates
         if extra:
             validated["extra"] = extra
         return validated

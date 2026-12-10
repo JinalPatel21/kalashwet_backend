@@ -1,10 +1,10 @@
 from datetime import date
 from decimal import Decimal
-from time import time
 
 from django.db import transaction
 from django.db.models import Q
 
+from core.base import make_code
 from inventory.models import DiamondLot, JewelleryStock
 from karigar.models import PartyAccount, PartyLedgerEntry
 from karigar.serializers import PartyAccountSerializer, PartyLedgerEntrySerializer
@@ -319,7 +319,7 @@ def _record_party_action(party_id, payload, action):
     diamond_pieces = int(n(payload.get("diamondPieces", payload.get("pieces"))))
 
     entry_kwargs = {
-        "voucher_no": payload.get("voucherNo") or f"VOUCH-{int(time()) % 1000000:06d}",
+        "voucher_no": payload.get("voucherNo") or make_code("VOUCH"),
         "entry_date": payload.get("date") or date.today().isoformat(),
         "party": party,
         "party_name": party.name,
@@ -412,7 +412,7 @@ def _record_party_action(party_id, payload, action):
             from inventory.services import material_sources
             materials = material_sources(job_card, diamonds_set_carats=diamond_carats) if job_card else None
             JewelleryStock.objects.create(
-                sku=payload.get("sku") or f"KW-JW-{int(time()) % 100000}",
+                sku=payload.get("sku") or make_code("JWL"),
                 title=payload.get("productTitle") or "Finished jewellery",
                 category=payload.get("category") or "Rings",
                 gold_purity=payload.get("goldPurity") or "18K",
@@ -630,8 +630,12 @@ def _record_party_action(party_id, payload, action):
                 ),
             })
     elif action == "labour-bill":
+        from karigar.services.labour import labour_rate_for
         gold = n(payload.get("goldWeightGrams"))
-        making_rate = n(payload.get("makingRatePerGram", party.making_rate_per_gram))
+        item_type = str(payload.get("category") or payload.get("itemCategory") or "").strip()
+        # A blank rate takes this karigar's rate for the item type (or the default rate).
+        typed_rate = payload.get("makingRatePerGram")
+        making_rate = n(typed_rate) if typed_rate not in (None, "") else labour_rate_for(party, item_type)
         making = n(payload.get("makingAmount")) or round(gold * making_rate, 2)
         setting_count = int(n(payload.get("settingStoneCount")))
         setting_rate = n(payload.get("settingRatePerStone", party.setting_rate_per_stone))
@@ -651,8 +655,10 @@ def _record_party_action(party_id, payload, action):
             "setting_rate_per_stone": Decimal(str(setting_rate)),
             "setting_amount": Decimal(str(setting)),
             "cad_laser_charges": Decimal(str(other)),
-            "description": f"Making & setting labour bill for {party.name}",
+            "description": f"Making & setting labour bill for {party.name}" + (f" ({item_type})" if item_type else ""),
         })
+        if item_type:
+            entry_kwargs["extra"] = {"itemCategory": item_type}
     else:
         return None, "Unknown party transaction."
 

@@ -54,6 +54,30 @@ def _sold_on(piece):
     return str((piece.extra or {}).get("invoiceNumber") or "")
 
 
+def _same_customer(name_a, phone_a, name_b, phone_b):
+    digits = lambda v: "".join(ch for ch in str(v or "") if ch.isdigit())[-10:]  # noqa: E731
+    if digits(phone_a) and digits(phone_b):
+        return digits(phone_a) == digits(phone_b)
+    return str(name_a or "").strip().lower() == str(name_b or "").strip().lower()
+
+
+def _check_not_reserved_for_other(piece, invoice):
+    """A piece made for a customer's order is kept for that customer until the order is billed."""
+    order_id = str((piece.extra or {}).get("orderId") or "")
+    if not order_id.isdigit() or str(invoice.order_id or "") == order_id:
+        return
+    from orders.models import ManufacturingOrder
+
+    order = ManufacturingOrder.objects.active().filter(pk=int(order_id)).first()
+    if not order or (order.workflow or {}).get("invoiceId") or str(order.status or "").upper() == "CANCELLED":
+        return
+    if not _same_customer(order.customer_name, order.customer_phone, invoice.customer_name, invoice.customer_phone):
+        raise serializers.ValidationError({
+            "items": f"{piece.tag_number or piece.sku or 'This piece'} is kept for order {order.order_number} "
+                     f"({order.customer_name or 'customer'}). Bill it to that customer, or cancel the order first."
+        })
+
+
 def sync_sold_stock(invoice):
     """Make stock match the bill: pieces on it SOLD, pieces taken off it back IN_STOCK."""
     from inventory.models import JewelleryStock, StockMovement
@@ -82,6 +106,7 @@ def sync_sold_stock(invoice):
                 "items": f"{piece.tag_number or piece.sku or 'This piece'} is already sold"
                          + (f" on bill {other}." if other else ".")
             })
+        _check_not_reserved_for_other(piece, invoice)
         piece.extra = {**(piece.extra or {}), "invoiceNumber": number, "soldAt": date.today().isoformat(),
                        "statusBeforeSale": piece.status}
         piece.status = "SOLD"

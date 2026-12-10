@@ -166,3 +166,24 @@ def next_order_number():
         return _max_numeric_suffix(existing, head)
 
     return f"{head}{next_value(f'order:{head}', seed):04d}"
+
+
+def note_used_code(code):
+    """A code saved from outside next_document_code (typed, or worked out on screen):
+    move its counter past it, so the server never hands the same number out again."""
+    match = re.match(r"^([A-Z0-9]{1,6})-([A-Z0-9]{1,6})-(\d{1,9})$", str(code or "").strip().upper())
+    if not match:
+        return
+    brand, tag, number = match.group(1), match.group(2), int(match.group(3))
+    key = f"doc:{brand}:{tag}"
+    with transaction.atomic():
+        row = DocumentSequence.objects.select_for_update().filter(key=key).first()
+        if row is None:
+            try:
+                with transaction.atomic():
+                    DocumentSequence.objects.create(key=key, last_value=number)
+            except IntegrityError:
+                row = DocumentSequence.objects.select_for_update().get(key=key)
+        if row is not None and row.last_value < number:
+            row.last_value = number
+            row.save(update_fields=["last_value", "updated_at"])
