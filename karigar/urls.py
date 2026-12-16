@@ -21,6 +21,8 @@ urlpatterns = [
     path("<str:pk>/pay-cash", PartyActionView.as_view(action="pay-cash"), name="karigar-pay-cash"),
     path("<str:pk>/bhav-cut", PartyActionView.as_view(action="bhav-cut"), name="karigar-bhav-cut"),
     path("<str:pk>/receive-cash", PartyActionView.as_view(action="receive-cash"), name="karigar-receive-cash"),
+    path("<str:pk>/charge-customer-gold", PartyActionView.as_view(action="charge-customer-gold"), name="customer-charge-gold"),
+    path("<str:pk>/receive-customer-gold", PartyActionView.as_view(action="receive-customer-gold"), name="customer-receive-gold"),
     path("<str:pk>/labour-bill", PartyActionView.as_view(action="labour-bill"), name="karigar-labour-bill"),
     path("<str:pk>", KarigarDetailView.as_view(), name="karigar-detail"),
 ]

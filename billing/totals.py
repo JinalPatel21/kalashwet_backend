@@ -104,6 +104,9 @@ def compute_from_items(data, gst_rate, home_state_code=DEFAULT_HOME_STATE_CODE):
     gst = Decimal("0") if zero_tax else paise(taxable * rate / 100)
     inter = is_inter_state(data, home_state_code) and not zero_tax
     cgst, sgst, igst = gst_split(gst, inter)
+    raw_total = paise(taxable + gst)
+    total = rupees(raw_total)
+    round_off = (total - raw_total).quantize(Decimal("0.01"))
     return {
         "line_totals": line_totals,
         "items_subtotal": items_subtotal,
@@ -111,7 +114,9 @@ def compute_from_items(data, gst_rate, home_state_code=DEFAULT_HOME_STATE_CODE):
         "taxable": taxable,
         "gst_rate": rate,
         "gst": gst,
-        "total": taxable + gst,
+        "raw_total": raw_total,
+        "round_off": round_off,
+        "total": total,
         "inter_state": inter,
         "cgst": cgst, "sgst": sgst, "igst": igst,
     }
@@ -153,6 +158,8 @@ def apply_tax_metadata(metadata, result):
         "cgstAmount": float(result["cgst"]),
         "sgstAmount": float(result["sgst"]),
         "igstAmount": float(result["igst"]),
+        "rawTotal": float(result.get("raw_total", result["total"])),
+        "roundOff": float(result.get("round_off", 0)),
         "grandTotal": float(result["total"]),
     })
     if "other_charges" in result:

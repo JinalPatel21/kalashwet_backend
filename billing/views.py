@@ -77,6 +77,7 @@ class InvoiceDetailView(_LockContext, ERPRetrieveUpdateDestroyAPIView):
             # Its pieces go back to stock and its receipts leave the cashbook.
             posting.sync_sold_stock(invoice)
             posting.remove_receipts(invoice)
+            posting.sync_pure_gold_due(invoice)
         return self.respond(message="Invoice deleted.")
 
 
@@ -127,12 +128,8 @@ class CustomerDuesView(ERPAPIView):
         return self.respond(customer_dues(request.query_params))
 
     def post(self, request):
-        from billing.dues import cheque_bounced, collect_payment, save_follow_up, send_reminder, send_reminders
+        from billing.dues import collect_payment, save_follow_up, send_reminder, send_reminders
 
-        if self.action == "cheque-bounce":
-            result = cheque_bounced(request.data)
-            return self.respond(result, f"Cheque of Rs.{result['bounced']:,.2f} marked bounced on {result['invoiceNumber']}. "
-                                        f"Rs.{result['due']:,.2f} is due again.")
         if self.action == "collect":
             result = collect_payment(request.data)
             left = f"Rs.{result['due']:,.2f} still due." if result["due"] > 0.5 else "Bill fully paid."

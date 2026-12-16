@@ -321,3 +321,191 @@ def remove_receipts(invoice):
     for entry in PartyLedgerEntry.objects.active().filter(extra__invoiceId=str(invoice.pk)):
         entry.is_active = False
         entry.save(update_fields=["is_active", "updated_at"])
+
+
+def _zero_rate_pure_gold_summary(invoice):
+    """Sum pure 24K gold due across active, non-silver items whose gold rate & value are 0."""
+    from core.metals import SILVER, metal_of_purity
+    from inventory.services import resolve_purity_percentage
+
+    pure_grams = 0.0
+    net_grams = 0.0
+    purities = []
+    pcts = []
+    designs = []
+    for item in (invoice.items or []):
+        if not isinstance(item, dict) or item.get("isReturned"):
+            continue
+        purity = str(item.get("goldPurity") or item.get("purity") or "").strip()
+        if metal_of_purity(purity) == SILVER:
+            continue
+        net_wt = float(_dec(item.get("netWeightGrams")))
+        gold_rate = float(_dec(item.get("goldRatePerGram")))
+        gold_val = float(_dec(item.get("goldValue")))
+        if net_wt > 0 and gold_rate == 0 and gold_val == 0:
+            explicit_tunch = _dec(item.get("tunch"))
+            if explicit_tunch > 0:
+                pct = float(explicit_tunch)
+            else:
+                pct = float(resolve_purity_percentage(purity) or Decimal("75.0"))
+            pure_grams += round(net_wt * pct / 100.0, 3)
+            net_grams += net_wt
+            if purity and purity not in purities:
+                purities.append(purity)
+            pcts.append(pct)
+            d_no = str(item.get("designNumber") or "").strip()
+            if d_no and d_no not in designs:
+                designs.append(d_no)
+    return {
+        "pure_grams": round(pure_grams, 3),
+        "net_grams": round(net_grams, 3),
+        "purity_label": ", ".join(purities) if purities else "24K",
+        "avg_pct": round(sum(pcts) / len(pcts), 2) if pcts else 100.0,
+        "design_number": ", ".join(designs),
+    }
+
+
+def sync_pure_gold_due(invoice):
+    """Keep customer pure-gold ledger debit in sync when a bill charges 0 for gold.
+
+    - Active bill with zero-rate gold items (> 0g): ensure a single CUSTOMER_GOLD_DUE
+      DEBIT exists on the customer's ledger (reusing any pre-existing order-linked row
+      so an order like Dharitri's never gets duplicated).
+    - Inactive bill or all gold items priced (> 0): deactivate any invoice-created
+      CUSTOMER_GOLD_DUE row while leaving pre-existing order-level rows intact unless
+      rate is explicitly priced on an invoice without order-level ownership.
+    """
+    from karigar.models import PartyLedgerEntry
+    from karigar.services.parties import find_or_create_customer_party, record_party_action
+
+    summary = _zero_rate_pure_gold_summary(invoice)
+    pure_grams = summary["pure_grams"]
+
+    inv_entries = list(
+        PartyLedgerEntry.objects.active().filter(
+            category="CUSTOMER_GOLD_DUE",
+            extra__invoiceId=str(invoice.pk),
+        ).order_by("id")
+    )
+    from django.db.models import Q
+
+    order_q = Q()
+    if invoice.order_id:
+        order_q |= Q(order_id=str(invoice.order_id))
+    if invoice.order_number:
+        order_q |= Q(extra__orderNumber=str(invoice.order_number).strip())
+    if invoice.invoice_number:
+        order_q |= Q(extra__invoiceNumber=str(invoice.invoice_number).strip())
+    order_entries = []
+    if order_q:
+        order_entries = list(
+            PartyLedgerEntry.objects.active().filter(order_q, category="CUSTOMER_GOLD_DUE").order_by("id")
+        )
+
+    if not invoice.is_active or pure_grams <= 0:
+        for entry in inv_entries:
+            entry.is_active = False
+            entry.save(update_fields=["is_active", "updated_at"])
+        meta = dict(invoice.metadata or {})
+        if invoice.is_active and meta.get("goldSettlementMode") == "PURE_GOLD_RETURN":
+            meta["goldSettlementMode"] = "CASH"
+            meta["pureGoldDueGrams"] = 0
+            invoice.metadata = meta
+            invoice.save(update_fields=["metadata", "updated_at"])
+        return None
+
+    meta = dict(invoice.metadata or {})
+    meta["goldSettlementMode"] = "PURE_GOLD_RETURN"
+    meta["pureGoldDueGrams"] = pure_grams
+    meta["goldRate24k"] = 0
+    invoice.metadata = meta
+    invoice.save(update_fields=["metadata", "updated_at"])
+
+    cust_meta = meta.get("customer") if isinstance(meta.get("customer"), dict) else {}
+    party = find_or_create_customer_party(
+        invoice.customer_name or "Walk-in Customer",
+        phone=invoice.customer_phone or cust_meta.get("phone") or "",
+        city=cust_meta.get("state") or "",
+        address=getattr(invoice, "customer_address", "") or cust_meta.get("address") or "",
+    )
+
+    existing = inv_entries[0] if inv_entries else (order_entries[0] if order_entries else None)
+    if existing:
+        is_invoice_owned = bool(inv_entries) or bool((existing.extra or {}).get("autoCreatedByInvoice"))
+        extra = {
+            **(existing.extra or {}),
+            "pureGoldGrams": pure_grams,
+            "sourcePurity": summary["purity_label"],
+            "sourcePurityPercentage": summary["avg_pct"],
+            "sourceNetWeightGrams": summary["net_grams"],
+            "invoiceNumber": invoice.invoice_number,
+        }
+        if invoice.order_number:
+            extra.setdefault("orderNumber", invoice.order_number)
+        if is_invoice_owned:
+            extra["invoiceId"] = str(invoice.pk)
+            extra["autoCreatedByInvoice"] = True
+        else:
+            extra["linkedInvoiceId"] = str(invoice.pk)
+        existing.party_id = party.pk
+        existing.party_name = party.name
+        existing.gold_weight_grams = Decimal(str(pure_grams))
+        existing.net_weight_grams = Decimal(str(summary["net_grams"] or pure_grams))
+        existing.order_id = str(invoice.order_id or existing.order_id or "")
+        if summary["design_number"]:
+            existing.design_number = summary["design_number"]
+        existing.extra = extra
+        existing.save()
+        for extra_dup in inv_entries[1:]:
+            extra_dup.is_active = False
+            extra_dup.save(update_fields=["is_active", "updated_at"])
+        entry = existing
+    else:
+        entry_date = (str(invoice.invoice_date or "").strip()[:10]) or date.today().isoformat()
+        ref_label = invoice.order_number or invoice.invoice_number
+        voucher, err = record_party_action(
+            party.pk,
+            {
+                "entryDate": entry_date,
+                "pureGoldGrams": pure_grams,
+                "rawWeightGrams": summary["net_grams"],
+                "goldPurity": summary["purity_label"],
+                "purity": summary["purity_label"],
+                "purityPercentage": summary["avg_pct"],
+                "orderId": str(invoice.order_id or ""),
+                "orderNumber": invoice.order_number or "",
+                "invoiceNumber": invoice.invoice_number or "",
+                "designNumber": summary["design_number"],
+                "description": f"Pure gold (24K) due for {ref_label} ({summary['net_grams']:.3f}g @ {summary['avg_pct']:.2f}%)",
+            },
+            "charge-customer-gold",
+        )
+        if err or not voucher:
+            raise serializers.ValidationError({"goldDue": err or "Could not record pure gold due in customer ledger."})
+        entry = PartyLedgerEntry.objects.filter(voucher_no=voucher.get("voucherNo")).first()
+        if entry:
+            entry.extra = {
+                **(entry.extra or {}),
+                "invoiceId": str(invoice.pk),
+                "invoiceNumber": invoice.invoice_number,
+                "autoCreatedByInvoice": True,
+            }
+            entry.save(update_fields=["extra", "updated_at"])
+
+    if invoice.order_id:
+        from orders.models import ManufacturingOrder
+        order_obj = ManufacturingOrder.objects.filter(pk=invoice.order_id).first()
+        if order_obj:
+            wf = dict(order_obj.workflow or {})
+            wf["goldSettlement"] = {
+                "mode": "PURE_GOLD_RETURN",
+                "partyId": str(party.pk),
+                "partyName": party.name,
+                "pureGoldGrams": pure_grams,
+                "purityPercentage": summary["avg_pct"],
+                "voucherNo": entry.voucher_no if entry else "",
+                "invoiceNumber": invoice.invoice_number,
+            }
+            order_obj.workflow = wf
+            order_obj.save(update_fields=["workflow", "updated_at"])
+    return entry

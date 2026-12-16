@@ -156,16 +156,16 @@ def next_invoice_number(prefix=None):
 
 
 def next_order_number():
-    """Storefront order number: <BRAND> + yymmdd + per-day counter (e.g. KW2612040007)."""
+    """Short storefront order number: <BRAND>-WEB-001 (e.g. KW-WEB-001)."""
     from orders.models import Order
 
-    head = f"{company_short_code()}{timezone.localdate():%y%m%d}"
+    head = f"{company_short_code()}-WEB-"
 
     def seed():
         existing = Order.objects.filter(number__startswith=head).values_list("number", flat=True)
         return _max_numeric_suffix(existing, head)
 
-    return f"{head}{next_value(f'order:{head}', seed):04d}"
+    return f"{head}{next_value(f'order:{head}', seed):03d}"
 
 
 def note_used_code(code):

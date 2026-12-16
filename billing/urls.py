@@ -10,7 +10,6 @@ urlpatterns=[
  path("dues/remind",CustomerDuesView.as_view(action="remind")),
  path("dues/follow-up",CustomerDuesView.as_view(action="follow-up")),
  path("dues/collect",CustomerDuesView.as_view(action="collect")),
- path("dues/cheque-bounce",CustomerDuesView.as_view(action="cheque-bounce")),
  path("from-storefront/<str:pk>",StorefrontToInvoiceView.as_view()),
  path("quotations/all",QuotationsView.as_view()),
  path("quotations",QuotationsView.as_view()),

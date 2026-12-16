@@ -299,6 +299,7 @@ def cancel_invoice(invoice, payload):
     invoice.is_active = False
     invoice.save()
     posting.sync_sold_stock(invoice)
+    posting.sync_pure_gold_due(invoice)
     return invoice
 
 

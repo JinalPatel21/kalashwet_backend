@@ -203,6 +203,134 @@ def _workflow_conflict(instance, workflow, action):
     return None
 
 
+def _compute_order_pure_gold(instance, workflow):
+    """Return (pure_gold_grams, raw_net_grams, purity_label, purity_pct) for an order."""
+    from inventory.services import resolve_purity_percentage
+
+    factory_data = dict(workflow.get("factoryData") or workflow.get("factoryIssue") or {})
+    meta = dict(instance.metadata or {})
+    specs = dict(meta.get("specs") or {})
+    purity_label = str(
+        factory_data.get("returnedPurity")
+        or specs.get("purity")
+        or instance.purity
+        or factory_data.get("purity")
+        or "18K"
+    )
+    pct_dec = (
+        resolve_purity_percentage(factory_data.get("returnedPurityPercentage"))
+        if factory_data.get("returnedPurityPercentage") not in (None, "")
+        else resolve_purity_percentage(purity_label, default="75")
+    )
+    pct_val = float(pct_dec or Decimal("75"))
+    raw_wt = _finite(
+        factory_data.get("returnedGoldWeight")
+        or specs.get("netWeightGrams")
+        or factory_data.get("issuedGoldWeight")
+        or 0
+    )
+    returned_fine = _finite(factory_data.get("returnedFineGrams") or 0)
+    if returned_fine > 0:
+        pure_wt = round(returned_fine, 3)
+    elif raw_wt > 0:
+        pure_wt = round(raw_wt * pct_val / 100.0, 3)
+    else:
+        pure_wt = round(_finite(factory_data.get("fineGoldGrams") or factory_data.get("issuedFineGrams") or 0), 3)
+    return pure_wt, round(raw_wt, 3), purity_label, round(pct_val, 2)
+
+
+def _post_order_gold_due(instance, workflow, body, now_ts, allow_existing_skip=False):
+    """Create or update a CUSTOMER_GOLD_DUE ledger debit for an order."""
+    from karigar.serializers import PartyLedgerEntrySerializer
+    from karigar.services.parties import find_or_create_customer_party, record_party_action
+
+    meta = dict(instance.metadata or {})
+    cust_meta = dict(meta.get("customer") or {})
+    auto_pure, raw_wt, purity_label, pct_val = _compute_order_pure_gold(instance, workflow)
+    explicit_pure = body.get("pureGoldGrams")
+    pure_wt = round(max(0.0, _finite(explicit_pure)), 3) if explicit_pure not in (None, "") else auto_pure
+    if pure_wt <= 0:
+        raise StockRuleError("Pure gold weight must be greater than zero.")
+
+    party = find_or_create_customer_party(
+        instance.customer_name or cust_meta.get("name") or "Customer",
+        phone=instance.customer_phone or cust_meta.get("phone") or "",
+        city=cust_meta.get("city") or "",
+        address=cust_meta.get("address") or "",
+    )
+    entry_date = str(body.get("date") or date.today().isoformat())[:10]
+    invoice_no = str(body.get("invoiceNumber") or workflow.get("invoiceNumber") or "").strip()
+    desc = str(body.get("description") or "").strip() or (
+        f"Pure gold (24K) due for {instance.order_number}"
+        + (f" ({raw_wt:.3f}g {purity_label} @ {pct_val:.2f}%)" if raw_wt > 0 else "")
+    )
+    existing = PartyLedgerEntry.objects.active().filter(
+        order_id=str(instance.pk),
+        category="CUSTOMER_GOLD_DUE",
+    ).first()
+    if existing:
+        if allow_existing_skip:
+            voucher = PartyLedgerEntrySerializer(existing).data
+        elif not body.get("updateExisting"):
+            raise StockRuleError(
+                f"Pure gold due ({float(existing.gold_weight_grams):.3f}g) is already recorded for order {instance.order_number}."
+            )
+        else:
+            existing.party = party
+            existing.party_name = party.name
+            existing.entry_date = entry_date
+            existing.gold_weight_grams = Decimal(str(pure_wt))
+            existing.net_weight_grams = Decimal(str(raw_wt or pure_wt))
+            existing.description = desc
+            if "notes" in body:
+                existing.notes = str(body.get("notes") or "")
+            existing.extra = {
+                **(existing.extra or {}),
+                "pureGoldGrams": pure_wt,
+                "sourcePurity": purity_label,
+                "sourcePurityPercentage": pct_val,
+                "sourceNetWeightGrams": raw_wt or pure_wt,
+                "orderNumber": instance.order_number,
+                **({"invoiceNumber": invoice_no} if invoice_no else {}),
+            }
+            existing.save()
+            voucher = PartyLedgerEntrySerializer(existing).data
+    else:
+        voucher, err = record_party_action(
+            party.pk,
+            {
+                "pureGoldGrams": pure_wt,
+                "rawWeightGrams": raw_wt or pure_wt,
+                "goldPurity": purity_label,
+                "purityPercentage": pct_val,
+                "date": entry_date,
+                "orderId": str(instance.pk),
+                "orderNumber": instance.order_number,
+                "invoiceNumber": invoice_no,
+                "designNumber": instance.design_number or "",
+                "description": desc,
+                "notes": str(body.get("notes") or ""),
+            },
+            "charge-customer-gold",
+        )
+        if err:
+            raise StockRuleError(err)
+
+    workflow["goldSettlement"] = {
+        "mode": "PURE_GOLD_RETURN",
+        "pureGoldGrams": pure_wt,
+        "sourceNetWeightGrams": raw_wt,
+        "sourcePurity": purity_label,
+        "sourcePurityPercentage": pct_val,
+        "voucherNo": voucher.get("voucherNo") or "",
+        "ledgerEntryId": voucher.get("id") or "",
+        "partyId": str(party.pk),
+        "recordedDate": entry_date,
+        "recordedAt": now_ts,
+    }
+    return voucher
+
+
 class ERPOrdersView(ERPAPIView):
     erp_module = "orders"
     erp_permission_key = "ORDERS"
@@ -789,7 +917,17 @@ class ERPOrdersView(ERPAPIView):
             }
             taxable = float(split["taxable"])
             gst_amt = float(split["gst"])
+            pure_gold_mode = (
+                str(body.get("goldSettlementMode") or (workflow.get("goldSettlement") or {}).get("mode") or "").upper()
+                == "PURE_GOLD_RETURN"
+            )
             invoice_items = build_invoice_items_from_order(instance, taxable_total=taxable)
+            if pure_gold_mode and total_val <= 0:
+                invoice_items = [
+                    {**it, "goldRatePerGram": 0, "goldValue": 0}
+                    if isinstance(it, dict) else it
+                    for it in invoice_items
+                ]
             if total_val <= 0:
                 # Order booked without a price: bill it from the actual weights and
                 # rates (gold + diamonds + making, to the paisa) instead of saving a
@@ -884,10 +1022,31 @@ class ERPOrdersView(ERPAPIView):
             workflow["invoiceId"] = str(invoice.pk)
             workflow["invoiceNumber"] = invoice.invoice_number
             workflow["invoicedAt"] = now_ts
+            if pure_gold_mode:
+                _post_order_gold_due(
+                    instance,
+                    workflow,
+                    {
+                        **body,
+                        "date": invoice_date_str,
+                        "invoiceNumber": invoice.invoice_number,
+                    },
+                    now_ts,
+                    allow_existing_skip=True,
+                )
             instance.workflow = workflow
             instance.save()
             inv_data = TaxInvoiceSerializer(invoice).data
             return self.respond(order_payload(instance), "Tax invoice generated.", invoice=inv_data)
+        elif action == "record-gold-due":
+            voucher = _post_order_gold_due(instance, workflow, body, now_ts)
+            instance.workflow = workflow
+            instance.save(update_fields=["workflow", "updated_at"])
+            return self.respond(
+                order_payload(instance),
+                f"Pure gold due ({workflow['goldSettlement']['pureGoldGrams']:.3f}g 24K) recorded in customer ledger.",
+                voucher=voucher,
+            )
         elif action == "collect-payment":
             amount = _finite(body.get("amount", 0) or 0)
             if amount <= 0:

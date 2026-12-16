@@ -69,7 +69,11 @@ def find_manufacturing_order(lookup):
 
 def save_manufacturing_order(data, instance=None):
     row = dict(data)
-    order_number = str(row.get("orderNumber") or row.get("orderRef") or (instance.order_number if instance else make_code("KS-ORD")))
+    explicit_no = str(row.get("orderNumber") or row.get("orderRef") or "").strip()
+    order_number = explicit_no or (instance.order_number if instance else make_code("KS-ORD"))
+    if explicit_no and instance is None:
+        from core.services.sequences import note_used_code
+        note_used_code(explicit_no)
     total = _num(
         row.get(
             "totalAmount",
@@ -107,7 +111,7 @@ def save_manufacturing_order(data, instance=None):
     customer = row.get("customer") if isinstance(row.get("customer"), dict) else {}
     workflow_keys = (
         "factoryData", "stockData", "deliveryData", "shippingData", "invoiceId", "invoiceNumber",
-        "factoryIssue", "factoryReceipt", "stockInward", "shipment", "deliveredAt",
+        "factoryIssue", "factoryReceipt", "stockInward", "shipment", "deliveredAt", "goldSettlement",
     )
     workflow = dict(instance.workflow or {}) if instance else {}
     for k in workflow_keys:

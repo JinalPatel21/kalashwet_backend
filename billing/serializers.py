@@ -120,9 +120,21 @@ class TaxInvoiceSerializer(serializers.ModelSerializer):
         )
         if has_items and (priced or "totalAmount" not in raw):
             # Itemised invoice: the server's figures win over any client total.
+            # On partial updates, inherit tax/supply settings from existing invoice when omitted.
+            inst_meta = dict(getattr(self.instance, "metadata", None) or {}) if self.instance else {}
+            calc_input = {
+                "items": items,
+                "otherCharges": raw.get("otherCharges") if "otherCharges" in raw else inst_meta.get("otherCharges", []),
+                "invoiceType": raw.get("invoiceType") if "invoiceType" in raw else inst_meta.get("invoiceType", ""),
+                "applyGst": raw.get("applyGst") if "applyGst" in raw else inst_meta.get("applyGst"),
+                "supplyType": raw.get("supplyType") if "supplyType" in raw else inst_meta.get("supplyType", ""),
+                "placeOfSupply": raw.get("placeOfSupply") if "placeOfSupply" in raw else inst_meta.get("placeOfSupply", ""),
+            }
+            if rate in (None, "") and self.instance is not None:
+                rate = self.instance.gst_rate
             for key in ("grandTotal", "finalAmount", "taxableAmount", "gstAmount", "subtotal"):
                 raw.pop(key, None)
-            result = T.compute_from_items(raw, rate, T.home_state_code())
+            result = T.compute_from_items(calc_input, rate, T.home_state_code())
             line_totals = iter(result["line_totals"])
             raw["items"] = [
                 {**item, "totalAmount": float(next(line_totals))} if isinstance(item, dict) else item
@@ -338,6 +350,7 @@ class TaxInvoiceSerializer(serializers.ModelSerializer):
             posting.post_split_receipts(invoice, rows, cash_now, entry_date=invoice.invoice_date or None)
         else:
             posting.post_receipt(invoice, cash_now, entry_date=invoice.invoice_date or None)
+        posting.sync_pure_gold_due(invoice)
 
     def update(self, instance, validated_data):
         from billing import lifecycle
@@ -398,6 +411,7 @@ class TaxInvoiceSerializer(serializers.ModelSerializer):
                     posting.sync_sold_stock(invoice)
             if "items" in validated_data:
                 posting.sync_sold_stock(invoice)
+            posting.sync_pure_gold_due(invoice)
             change = Decimal(str(invoice.paid_amount or 0)) - old_paid
             if split_edit:
                 # Book only what changed for each mode (and check the rows add up).

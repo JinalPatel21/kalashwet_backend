@@ -225,13 +225,48 @@ def party_statement(party_id, up_to=None):
     # Include unposted customer Sales Invoices as Debit rows so T-Ledger Debit vs Credit balances accurately
     if str(party.party_type or "").upper() == "CUSTOMER":
         # A refund row names its bill too; it must not hide the bill's sale row.
+        # Non-cash gold debits (e.g. CUSTOMER_GOLD_DUE) mention the order/bill too,
+        # and must never suppress the invoice's rupee sale row.
         sale_debits = [row for row in tx_rows
-                       if row.get("transactionType") == "DEBIT" and row.get("category") not in MONEY_BACK_CATEGORIES]
+                       if row.get("transactionType") == "DEBIT"
+                       and row.get("category") not in (MONEY_BACK_CATEGORIES | {"CUSTOMER_GOLD_DUE", "GOLD_ISSUE"})]
         existing_debit_refs = {str(row.get("voucherNo") or "").strip().upper() for row in sale_debits}
         existing_debit_descs = " ".join(str(row.get("description") or "").upper() for row in sale_debits)
+        # Merge order-linked CUSTOMER_GOLD_DUE rows onto their invoice's FINISHED_GOODS_SALE
+        # DEBIT row so an order's gold due and cash amount appear on one ledger line.
+        gold_due_by_order_id = {}
+        gold_due_by_order_no = {}
+        gold_due_by_inv_no = {}
+        for row in tx_rows:
+            if row.get("transactionType") == "DEBIT" and row.get("category") == "CUSTOMER_GOLD_DUE":
+                oid = str(row.get("orderId") or "").strip()
+                ono = str(row.get("orderNumber") or "").strip().upper()
+                ino = str(row.get("invoiceNumber") or "").strip().upper()
+                if oid:
+                    gold_due_by_order_id.setdefault(oid, []).append(row)
+                if ono:
+                    gold_due_by_order_no.setdefault(ono, []).append(row)
+                if ino:
+                    gold_due_by_inv_no.setdefault(ino, []).append(row)
+
+        merged_gold_ids = set()
         for inv in invoices_qs:
             inv_no = str(inv.invoice_number or "").strip()
             if inv_no and inv_no.upper() not in existing_debit_refs and inv_no.upper() not in existing_debit_descs:
+                matched_gold = []
+                if inv.order_id and str(inv.order_id) in gold_due_by_order_id:
+                    matched_gold = gold_due_by_order_id[str(inv.order_id)]
+                elif (inv.order_number or "").strip().upper() in gold_due_by_order_no:
+                    matched_gold = gold_due_by_order_no[(inv.order_number or "").strip().upper()]
+                elif inv_no.upper() in gold_due_by_inv_no:
+                    matched_gold = gold_due_by_inv_no[inv_no.upper()]
+
+                combined_gold = round(sum(float(g.get("goldWeightGrams") or 0) for g in matched_gold), 3)
+                gold_vouchers = [str(g.get("voucherNo") or "") for g in matched_gold if g.get("voucherNo")]
+                for g in matched_gold:
+                    if g.get("id") is not None:
+                        merged_gold_ids.add(str(g["id"]))
+
                 tx_rows.append({
                     "id": f"inv-{inv.pk}",
                     "voucherNo": inv_no,
@@ -244,10 +279,15 @@ def party_statement(party_id, up_to=None):
                     "category": "FINISHED_GOODS_SALE",
                     "transactionType": "DEBIT",
                     "amount": float(inv.total_amount or 0),
-                    "goldWeightGrams": 0,
+                    "goldWeightGrams": combined_gold,
+                    "goldPurity": "24K" if combined_gold > 0 else "",
+                    "goldVoucherNo": ", ".join(gold_vouchers),
                     "diamondCarats": 0,
                     "paymentMode": (inv.metadata or {}).get("paymentMode") or "Tax Invoice",
-                    "description": f"Sales Invoice {inv_no}",
+                    "description": (
+                        f"Sales Invoice {inv_no} + Pure Gold Due ({combined_gold:.3f}g 24K)"
+                        if combined_gold > 0 else f"Sales Invoice {inv_no}"
+                    ),
                     "isInvoiceDebit": True,
                 })
             # Each sales return is a credit note in the customer's favour.
@@ -269,6 +309,8 @@ def party_statement(party_id, up_to=None):
                         "paymentMode": "Credit Note",
                         "description": f"Sales return {ret.get('creditNoteNumber')} on bill {inv_no}: {ret.get('description') or ''}",
                     })
+        if merged_gold_ids:
+            tx_rows = [r for r in tx_rows if str(r.get("id") or "") not in merged_gold_ids]
 
     if up_to:
         # Bill / credit-note rows added above also stop at that day.
@@ -629,6 +671,100 @@ def _record_party_action(party_id, payload, action):
                     f"Advance received ₹{amount:,.2f} from {party.name}" if is_advance else f"Received ₹{amount:,.2f} from {party.name}"
                 ),
             })
+    elif action in ("charge-customer-gold", "receive-customer-gold"):
+        if str(party.party_type or "").upper() != "CUSTOMER":
+            return None, "Customer pure gold entries are only for Customer accounts."
+        from inventory.services import receive_bullion, resolve_purity_percentage
+
+        purity_label = str(payload.get("goldPurity") or ("24K" if action == "charge-customer-gold" else "24K")).strip() or "24K"
+        raw_wt = n(payload.get("rawWeightGrams", payload.get("grossWeightGrams", payload.get("goldWeightGrams"))))
+        pure_wt = n(payload.get("pureGoldGrams"))
+        explicit_pct = payload.get("purityPercentage")
+        purity_pct = (
+            resolve_purity_percentage(explicit_pct)
+            if explicit_pct not in (None, "")
+            else (resolve_purity_percentage(purity_label) or Decimal("99.90"))
+        )
+        if pure_wt <= 0 and raw_wt > 0:
+            pct_val = float(purity_pct or Decimal("99.90"))
+            pure_wt = round(raw_wt * pct_val / 100.0, 3) if pct_val < 99.5 else round(raw_wt, 3)
+        pure_wt = round(pure_wt, 3)
+        if pure_wt <= 0:
+            return None, "Enter a positive pure gold weight (grams)."
+
+        order_ref = str(payload.get("orderNumber") or "").strip()
+        invoice_ref = str(payload.get("invoiceNumber") or "").strip()
+        order_id_val = str(payload.get("orderId") or "").strip()
+
+        if action == "charge-customer-gold":
+            desc = str(payload.get("description") or "").strip() or (
+                f"Pure gold (24K) due for {order_ref or invoice_ref or 'jewellery order'}"
+            )
+            entry_kwargs.update({
+                "voucher_no": payload.get("voucherNo") or make_code("CGD"),
+                "category": "CUSTOMER_GOLD_DUE",
+                "transaction_type": "DEBIT",
+                "amount": Decimal("0.00"),
+                "gold_weight_grams": Decimal(str(pure_wt)),
+                "net_weight_grams": Decimal(str(round(raw_wt or pure_wt, 3))),
+                "gold_purity": "24K",
+                "metal": "GOLD",
+                "order_id": order_id_val,
+                "design_number": str(payload.get("designNumber") or ""),
+                "payment_mode": "Metal Due",
+                "description": desc,
+                "extra": {
+                    "pureGoldGrams": pure_wt,
+                    "sourcePurity": purity_label,
+                    "sourcePurityPercentage": float(purity_pct or Decimal("99.90")),
+                    "sourceNetWeightGrams": round(raw_wt or pure_wt, 3),
+                    **({"orderNumber": order_ref} if order_ref else {}),
+                    **({"invoiceNumber": invoice_ref} if invoice_ref else {}),
+                },
+            })
+        else:
+            inward_grams = round(raw_wt if raw_wt > 0 else pure_wt, 3)
+            add_to_vault = payload.get("addToBullionVault", True) is not False
+            batch = None
+            if add_to_vault and inward_grams > 0:
+                batch = receive_bullion(
+                    inward_grams,
+                    scrap=False,
+                    source=f"Customer: {party.name}",
+                    reference_number=order_ref or invoice_ref or entry_kwargs["voucher_no"],
+                    purity_percentage=purity_pct,
+                    fallback_purity=purity_pct,
+                    note=f"Pure gold returned by customer {party.name}" + (f" ({order_ref})" if order_ref else ""),
+                    metal="GOLD",
+                )
+            desc = str(payload.get("description") or "").strip() or (
+                f"Pure gold (24K) returned by {party.name}"
+                + (f" ({inward_grams:.3f}g @ {float(purity_pct or 99.9):.2f}%)" if abs(inward_grams - pure_wt) >= 0.001 else "")
+            )
+            entry_kwargs.update({
+                "voucher_no": payload.get("voucherNo") or make_code("CGR"),
+                "category": "CUSTOMER_GOLD_RETURN",
+                "transaction_type": "CREDIT",
+                "amount": Decimal("0.00"),
+                "gold_weight_grams": Decimal(str(pure_wt)),
+                "finished_weight_grams": Decimal(str(pure_wt)),
+                "net_weight_grams": Decimal(str(inward_grams)),
+                "gold_purity": "24K",
+                "metal": "GOLD",
+                "order_id": order_id_val,
+                "payment_mode": "Pure Gold Return",
+                "description": desc,
+                "extra": {
+                    "pureGoldGrams": pure_wt,
+                    "receivedWeightGrams": inward_grams,
+                    "receivedPurity": purity_label,
+                    "receivedPurityPercentage": float(purity_pct or Decimal("99.90")),
+                    "addedToVault": bool(batch),
+                    "bullionBatchNumber": batch.batch_number if batch else "",
+                    **({"orderNumber": order_ref} if order_ref else {}),
+                    **({"invoiceNumber": invoice_ref} if invoice_ref else {}),
+                },
+            })
     elif action == "labour-bill":
         from karigar.services.labour import labour_rate_for
         gold = n(payload.get("goldWeightGrams"))
@@ -664,6 +800,33 @@ def _record_party_action(party_id, payload, action):
 
     entry = PartyLedgerEntry.objects.create(**entry_kwargs)
     return PartyLedgerEntrySerializer(entry).data, None
+
+
+def find_or_create_customer_party(name, phone="", city="", address=""):
+    """Locate an existing CUSTOMER PartyAccount by phone or name, or create one."""
+    clean_name = str(name or "").strip() or "Customer"
+    clean_phone = str(phone or "").strip()
+    qs = PartyAccount.objects.active().filter(party_type="CUSTOMER")
+    party = None
+    if clean_phone:
+        digits = "".join(ch for ch in clean_phone if ch.isdigit())[-10:]
+        if digits:
+            for cand in qs:
+                cand_digits = "".join(ch for ch in str(cand.phone or "") if ch.isdigit())[-10:]
+                if cand_digits and cand_digits == digits:
+                    party = cand
+                    break
+    if party is None:
+        party = qs.filter(Q(name__iexact=clean_name) | Q(firm_name__iexact=clean_name)).first()
+    if party is None:
+        party = PartyAccount.objects.create(
+            name=clean_name,
+            party_type="CUSTOMER",
+            phone=clean_phone,
+            city=str(city or "").strip(),
+            address=str(address or "").strip(),
+        )
+    return party
 
 
 def find_ledger_entry(identifier):

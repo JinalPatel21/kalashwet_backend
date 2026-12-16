@@ -20,8 +20,9 @@ def make_code(prefix):
         return next_document_code(prefix)
     except Exception as exc:  # noqa: BLE001 - numbering must never block a save
         import logging
-        logging.getLogger(__name__).warning("Short number for %s not issued (%s); using a long one.", prefix, exc)
-        return f"{prefix}-{int(time() * 1000)}-{uuid4().hex[:6]}"
+        logging.getLogger(__name__).warning("Short number for %s not issued (%s); using a short fallback.", prefix, exc)
+        short_tag = str(prefix or "DOC").strip().upper().replace("KS-", "")[:6] or "DOC"
+        return f"{short_tag}-{uuid4().hex[:4].upper()}"
 
 
 def MoneyField(**kwargs):
