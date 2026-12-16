@@ -607,6 +607,48 @@ def build_dashboard_summary(on_date=None):
                              for inv in day_bills), 2),
     }
 
+    # Sales for each of the 30 days up to the chosen day: before GST, less returns
+    # (the same figure as "revenue" above and in Profit & Loss).
+    from datetime import timedelta
+
+    live_bills = [inv for inv in invoices if not is_cancelled(inv)]
+    trend = {}
+    for back in range(29, -1, -1):
+        key = (today_dt - timedelta(days=back)).isoformat()
+        trend[key] = {"date": key, "sales": 0.0, "bills": 0, "orders": 0, "ordersValue": 0.0}
+    for inv in live_bills:
+        row = trend.get(str(inv.invoice_date or "")[:10])
+        if row is not None:
+            row["sales"] += float(inv.taxable_amount or inv.total_amount or 0) - float(credit_note_taxable(inv))
+            row["bills"] += 1
+    for o in orders:
+        booked = as_of.booked_on(o)
+        row = trend.get(booked.isoformat()) if booked else None
+        if row is not None:
+            row["orders"] += 1
+            row["ordersValue"] += float(o.total_amount or 0)
+    sales_trend = [{**row, "sales": round(row["sales"], 2), "ordersValue": round(row["ordersValue"], 2)}
+                   for row in trend.values()]
+
+    # Item types sold in the chosen day's month, by bill value (largest first).
+    month_key = today_str[:7]
+    by_category = {}
+    for inv in live_bills:
+        if str(inv.invoice_date or "")[:7] != month_key:
+            continue
+        for item in inv.items or []:
+            if not isinstance(item, dict):
+                continue
+            name = str(item.get("category") or "").strip() or "Other"
+            row = by_category.setdefault(name, {"category": name, "value": 0.0, "pieces": 0})
+            row["value"] += float(item.get("totalAmount") or 0)
+            row["pieces"] += 1
+    top_categories = sorted(
+        ({**row, "value": round(row["value"], 2)} for row in by_category.values()),
+        key=lambda row: row["value"],
+        reverse=True,
+    )[:6]
+
     recent_orders = []
     for o in (day_orders if past_day else orders)[:8]:
         payload = order_payload(o)
@@ -664,6 +706,8 @@ def build_dashboard_summary(on_date=None):
         "totalCustomerReceivables": total_customer_receivables,
         "totalDesigns": designs_count,
         "recentOrders": recent_orders,
+        "salesTrend": sales_trend,
+        "topCategories": top_categories,
         "stock": {
             "totalJewelleryCount": len(jewellery),
             "totalJewelleryNetWt": total_jewellery_net_wt,

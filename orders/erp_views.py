@@ -349,6 +349,18 @@ class ERPOrdersView(ERPAPIView):
         return Response({"success": True, "count": len(rows), "orders": rows, "data": rows})
 
     def post(self, request, pk=None):
+        if self.action == "email-customer":
+            # Send (or send again) the booking email: order number, advance and estimate.
+            from .erp_emails import send_order_booked_email
+
+            instance = find_manufacturing_order(pk)
+            if not instance:
+                return self.error("Order not found.", 404)
+            to = str((request.data or {}).get("email") or "").strip() or None
+            sent, message = send_order_booked_email(instance, to=to)
+            if not sent:
+                return self.error(message, 400)
+            return self.respond(order_payload(instance), message, emailSent=True)
         if self.action:
             from inventory.services import InsufficientStock
             try:
@@ -360,8 +372,17 @@ class ERPOrdersView(ERPAPIView):
             except (ValueError, TypeError, ArithmeticError, AttributeError):
                 return self.error("Invalid number or field in the request.", 400)
         instance = save_manufacturing_order(request.data)
+        # Email the customer their order number, advance and estimate, unless the form said not to.
+        email_note = ""
+        email_sent = False
+        if (request.data or {}).get("sendEmail", True) not in (False, "false", "0", 0):
+            from .erp_emails import order_recipient, send_order_booked_email
+
+            if order_recipient(instance):
+                email_sent, email_note = send_order_booked_email(instance)
         payload = order_payload(instance)
-        return self.respond(payload, "Order created.", 201, order=payload)
+        message = f"Order created. {email_note}".strip()
+        return self.respond(payload, message, 201, order=payload, emailSent=email_sent)
 
     def put(self, request, pk):
         instance = find_manufacturing_order(pk)

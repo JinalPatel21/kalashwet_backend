@@ -1,0 +1,23 @@
+Dear {{ customer_name|default:"Customer" }},
+
+Thank you for your order with {{ shop }}. Your order is booked.
+
+Order number: {{ order_number }}
+Booked on: {{ order_date }}{% if delivery_date %}
+Expected ready by: {{ delivery_date }}{% endif %}{% if advance_paid %}
+Advance received: {{ advance }}{% if payment_mode %} by {{ payment_mode }}{% endif %}{% endif %}
+
+ESTIMATE
+{% for p in pieces %}
+- {{ p.name }}{% if p.purity %}, {{ p.purity }}{% if p.tone %} {{ p.tone }}{% endif %}{% endif %}{% if p.gross %}
+  Approx. gross weight: {{ p.gross }}{% endif %}{% if p.diamonds %}
+  Diamonds: {{ p.diamonds }}{% endif %}{% if p.price %}
+  Approx. price: {{ p.price }}{% endif %}
+{% endfor %}{% if estimate %}
+Approx. total{% if gst %} (with GST {{ gst }}){% endif %}: {{ estimate }}{% if advance_paid %}
+Advance paid: {{ advance }}{% endif %}
+Approx. balance at delivery: {{ balance }}{% endif %}
+
+This is an estimate. The final bill depends on the actual weight of the finished piece and the gold rate on the day of billing.
+{% if shop_phone %}
+Questions? Call us at {{ shop_phone }} and mention order {{ order_number }}.{% endif %}

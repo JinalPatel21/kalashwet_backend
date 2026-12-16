@@ -1,0 +1,71 @@
+{% extends "orders/emails/base.html" %}
+{% block content %}
+<p style="margin:0 0 6px;font-size:15px;color:#26364a">Dear {{ customer_name|default:"Customer" }},</p>
+<p style="margin:0 0 20px;font-size:14px;line-height:1.6;color:#4b5b6e">
+  Thank you for your order with {{ shop }}. Your order is booked and we have started work on it.
+</p>
+
+<table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="border-collapse:collapse;background:#faf6ee;border:1px solid #eadfc8;border-radius:10px">
+  <tr>
+    <td style="padding:16px 18px">
+      <div style="font-size:12px;color:#8a7a5c">Order number</div>
+      <div style="font-size:20px;font-weight:bold;color:#6e5225;letter-spacing:.3px">{{ order_number }}</div>
+    </td>
+    <td style="padding:16px 18px;text-align:right">
+      <div style="font-size:12px;color:#8a7a5c">Booked on</div>
+      <div style="font-size:14px;color:#26364a">{{ order_date }}</div>
+      {% if delivery_date %}<div style="font-size:12px;color:#8a7a5c;margin-top:6px">Expected ready by</div>
+      <div style="font-size:14px;color:#26364a">{{ delivery_date }}</div>{% endif %}
+    </td>
+  </tr>
+</table>
+
+{% if advance_paid %}
+<table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="border-collapse:collapse;margin-top:14px;border:1px solid #cfe9dc;background:#f1faf5;border-radius:10px">
+  <tr>
+    <td style="padding:14px 18px;font-size:14px;color:#1f5f43">
+      <strong>Advance received: {{ advance }}</strong>{% if payment_mode %} by {{ payment_mode }}{% endif %}
+    </td>
+  </tr>
+</table>
+{% endif %}
+
+<h3 style="margin:26px 0 4px;font-size:16px;color:#26364a">Estimate</h3>
+<p style="margin:0 0 12px;font-size:13px;color:#6b7a8c">Approximate weight and price of your piece{{ pieces|length|pluralize }}.</p>
+
+{% for p in pieces %}
+<table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="border-collapse:collapse;border:1px solid #e9e4dc;border-radius:10px;margin-bottom:10px">
+  <tr>
+    {% if p.photo_cid %}
+    <td width="120" valign="top" style="padding:12px">
+      <img src="cid:{{ p.photo_cid }}" width="110" alt="{{ p.name }}" style="display:block;width:110px;height:auto;border-radius:8px;border:1px solid #eee">
+    </td>
+    {% endif %}
+    <td valign="top" style="padding:12px 14px;font-size:13px;color:#4b5b6e;line-height:1.7">
+      <div style="font-size:15px;font-weight:bold;color:#26364a">{{ p.name }}</div>
+      {% if p.category %}<div>{{ p.category }}</div>{% endif %}
+      {% if p.purity or p.tone %}<div>Metal: <strong style="color:#26364a">{{ p.purity }}{% if p.tone %} {{ p.tone }}{% endif %}</strong></div>{% endif %}
+      {% if p.gross %}<div>Approx. gross weight: <strong style="color:#26364a">{{ p.gross }}</strong>{% if p.net %} · net {{ p.net }}{% endif %}</div>{% endif %}
+      {% if p.diamonds %}<div>Diamonds: <strong style="color:#26364a">{{ p.diamonds }}</strong>{% if p.stone %} ({{ p.stone }}){% endif %}</div>{% endif %}
+      {% if p.price %}<div style="margin-top:4px">Approx. price: <strong style="color:#6e5225;font-size:14px">{{ p.price }}</strong></div>{% endif %}
+    </td>
+  </tr>
+</table>
+{% endfor %}
+
+{% if estimate %}
+<table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="border-collapse:collapse;margin-top:8px;font-size:14px;color:#4b5b6e">
+  <tr><td style="padding:6px 0">Approx. total{% if gst %} (with GST {{ gst }}){% endif %}</td><td style="padding:6px 0;text-align:right;font-weight:bold;color:#26364a">{{ estimate }}</td></tr>
+  {% if advance_paid %}<tr><td style="padding:6px 0">Advance paid</td><td style="padding:6px 0;text-align:right;color:#1f5f43">− {{ advance }}</td></tr>{% endif %}
+  <tr><td style="padding:10px 0 6px;border-top:1px solid #e9e4dc;font-weight:bold;color:#26364a">Approx. balance at delivery</td><td style="padding:10px 0 6px;border-top:1px solid #e9e4dc;text-align:right;font-size:18px;font-weight:bold;color:#6e5225">{{ balance }}</td></tr>
+</table>
+{% endif %}
+
+<p style="margin:18px 0 0;padding:12px 14px;background:#f7f7f5;border-radius:8px;font-size:12px;line-height:1.6;color:#6b7a8c">
+  This is an estimate. The final bill depends on the actual weight of the finished piece{% if gold_rate %} and the gold rate on the day of billing (today’s rate used: {{ gold_rate }}/g, 24K){% else %} and the gold rate on the day of billing{% endif %}.
+</p>
+
+{% if shop_phone or shop_email %}
+<p style="margin:18px 0 0;font-size:13px;color:#4b5b6e">Questions? Call us{% if shop_phone %} at <strong>{{ shop_phone }}</strong>{% endif %}{% if shop_email %} or write to {{ shop_email }}{% endif %}, and mention order {{ order_number }}.</p>
+{% endif %}
+{% endblock %}

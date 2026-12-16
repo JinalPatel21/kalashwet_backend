@@ -26,6 +26,7 @@ erp_urlpatterns = [
     path('<str:pk>/receive-factory', ERPOrdersView.as_view(action='receive-factory')),
     path('<str:pk>/inward-stock', ERPOrdersView.as_view(action='inward-stock')),
     path('<str:pk>/deliver', ERPOrdersView.as_view(action='deliver')),
+    path('<str:pk>/email-customer', ERPOrdersView.as_view(action='email-customer')),
     path('<str:pk>/ship', ERPOrdersView.as_view(action='ship')),
     path('<str:pk>/generate-invoice', ERPOrdersView.as_view(action='generate-invoice')),
     path('<str:pk>/collect-payment', ERPOrdersView.as_view(action='collect-payment')),
