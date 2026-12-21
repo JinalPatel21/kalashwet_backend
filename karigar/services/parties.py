@@ -525,6 +525,7 @@ def _record_party_action(party_id, payload, action):
             "description": f"Received {diamond_carats:.3f} ct diamonds [{lot.lot_number}] from {party.name}",
         })
     elif action in ("pay-cash", "bhav-cut"):
+        from orders.utils import _resolve_partner_name
         if amount <= 0:
             return None, "Amount must be greater than zero."
         if action == "pay-cash" and str(party.party_type or "").upper() == "CUSTOMER":
@@ -534,12 +535,25 @@ def _record_party_action(party_id, payload, action):
                 return None, f"{party.name}'s account is fully settled with no refundable credit balance."
             if amount > refundable + 0.01:
                 return None, f"Payout ₹{amount:,.2f} exceeds {party.name}'s refundable credit balance (₹{refundable:,.2f})."
+        pay_mode = str(payload.get("paymentMode") or "Cash")
+        partner_id, partner_name = _resolve_partner_name(payload.get("partnerId") or payload.get("paidByPartner"))
+        bank_acc = "" if "cash" in pay_mode.lower() else str(payload.get("bankAccount") or "").strip()
+        pay_extra = dict(entry_kwargs.get("extra") or {})
+        if partner_id:
+            pay_extra["paidByPartner"] = partner_id
+            pay_extra["paidByName"] = partner_name
+        if bank_acc:
+            pay_extra["bankAccount"] = bank_acc
+        desc = f"{'Bhav cut' if action == 'bhav-cut' else 'Paid'} ₹{amount:,.2f} to {party.name}"
+        if partner_name:
+            desc += f" (Paid by {partner_name})"
         entry_kwargs.update({
             "category": "BHAV_CUT" if action == "bhav-cut" else "CASH_PAID",
             "transaction_type": "DEBIT",
             "amount": Decimal(str(amount)),
-            "payment_mode": payload.get("paymentMode", "Cash"),
-            "description": f"{'Bhav cut' if action == 'bhav-cut' else 'Paid'} ₹{amount:,.2f} to {party.name}",
+            "payment_mode": pay_mode,
+            "description": desc[:300],
+            **({"extra": pay_extra} if pay_extra else {}),
         })
         if action == "bhav-cut":
             rate = n(payload.get("goldRatePerGram", payload.get("ratePerGram")))
@@ -549,8 +563,18 @@ def _record_party_action(party_id, payload, action):
                 "bhav_rate_per_gram": Decimal(str(rate)),
             })
     elif action == "receive-cash":
+        from orders.utils import _resolve_partner_name
         if amount <= 0:
             return None, "Amount must be greater than zero."
+        pay_mode = str(payload.get("paymentMode") or "Cash")
+        partner_id, partner_name = _resolve_partner_name(payload.get("partnerId") or payload.get("receivedByPartner"))
+        bank_acc = "" if "cash" in pay_mode.lower() else str(payload.get("bankAccount") or "").strip()
+        rec_extra = dict(entry_kwargs.get("extra") or {})
+        if partner_id:
+            rec_extra["receivedByPartner"] = partner_id
+            rec_extra["receivedByName"] = partner_name
+        if bank_acc:
+            rec_extra["bankAccount"] = bank_acc
         is_advance = bool(payload.get("isAdvance")) or str(
             payload.get("receiptType") or payload.get("category") or ""
         ).upper() in ("ADVANCE", "CUSTOMER_ADVANCE", "ADVANCE_DEPOSIT")
@@ -622,7 +646,9 @@ def _record_party_action(party_id, payload, action):
                         "voucherNo": entry_kwargs["voucher_no"],
                         "amount": float(take),
                         "date": entry_kwargs["entry_date"],
-                        "mode": payload.get("paymentMode", "Cash"),
+                        "mode": pay_mode,
+                        "bankAccount": bank_acc,
+                        "partnerId": partner_id,
                         "source": "PARTY_RECEIPT",
                     })
                     ord_obj.payments = payments
@@ -634,42 +660,47 @@ def _record_party_action(party_id, payload, action):
                     "category": "CASH_RECEIVED",
                     "transaction_type": "CREDIT",
                     "amount": Decimal(str(round(float(due_applied), 2))),
-                    "payment_mode": payload.get("paymentMode", "Cash"),
+                    "payment_mode": pay_mode,
                     "description": f"Due settlement ₹{float(due_applied):,.2f} from {party.name}",
+                    **({"extra": rec_extra} if rec_extra else {}),
                 })
                 entry_kwargs.update({
                     "voucher_no": make_code("ADV"),
                     "category": "CUSTOMER_ADVANCE",
                     "transaction_type": "CREDIT",
                     "amount": Decimal(str(advance_part)),
-                    "payment_mode": payload.get("paymentMode", "Cash"),
+                    "payment_mode": pay_mode,
                     "description": str(payload.get("purpose") or "").strip() or f"Advance deposit ₹{advance_part:,.2f} from {party.name}",
+                    **({"extra": rec_extra} if rec_extra else {}),
                 })
             elif advance_part > 0:
                 entry_kwargs.update({
                     "category": "CUSTOMER_ADVANCE",
                     "transaction_type": "CREDIT",
                     "amount": Decimal(str(advance_part)),
-                    "payment_mode": payload.get("paymentMode", "Cash"),
+                    "payment_mode": pay_mode,
                     "description": str(payload.get("purpose") or "").strip() or f"Advance deposit ₹{advance_part:,.2f} from {party.name}",
+                    **({"extra": rec_extra} if rec_extra else {}),
                 })
             else:
                 entry_kwargs.update({
                     "category": "CASH_RECEIVED",
                     "transaction_type": "CREDIT",
                     "amount": Decimal(str(amount)),
-                    "payment_mode": payload.get("paymentMode", "Cash"),
+                    "payment_mode": pay_mode,
                     "description": f"Received ₹{amount:,.2f} from {party.name}",
+                    **({"extra": rec_extra} if rec_extra else {}),
                 })
         else:
             entry_kwargs.update({
                 "category": "CUSTOMER_ADVANCE" if is_advance else "CASH_RECEIVED",
                 "transaction_type": "CREDIT",
                 "amount": Decimal(str(amount)),
-                "payment_mode": payload.get("paymentMode", "Cash"),
+                "payment_mode": pay_mode,
                 "description": str(payload.get("purpose") or "").strip() or (
                     f"Advance received ₹{amount:,.2f} from {party.name}" if is_advance else f"Received ₹{amount:,.2f} from {party.name}"
                 ),
+                **({"extra": rec_extra} if rec_extra else {}),
             })
     elif action in ("charge-customer-gold", "receive-customer-gold"):
         if str(party.party_type or "").upper() != "CUSTOMER":
@@ -799,6 +830,41 @@ def _record_party_action(party_id, payload, action):
         return None, "Unknown party transaction."
 
     entry = PartyLedgerEntry.objects.create(**entry_kwargs)
+    entry_extra = entry.extra if isinstance(entry.extra, dict) else {}
+    if action in ("pay-cash", "bhav-cut") and entry_extra.get("paidByPartner"):
+        from accounting.models import PartnerTransaction
+        PartnerTransaction.objects.create(
+            partner_id=str(entry_extra["paidByPartner"]),
+            partner_name=str(entry_extra.get("paidByName") or entry_extra["paidByPartner"]),
+            tx_type="POCKET_EXPENSE",
+            amount=entry.amount,
+            tx_date=entry.entry_date,
+            status="HELD",
+            description=entry.description[:300],
+            extra={
+                "partyLedgerId": str(entry.pk),
+                "partyName": party.name,
+                "paymentMode": entry.payment_mode,
+                "bankAccount": entry_extra.get("bankAccount") or "",
+            },
+        )
+    elif action == "receive-cash" and entry_extra.get("receivedByPartner"):
+        from accounting.models import PartnerTransaction
+        PartnerTransaction.objects.create(
+            partner_id=str(entry_extra["receivedByPartner"]),
+            partner_name=str(entry_extra.get("receivedByName") or entry_extra["receivedByPartner"]),
+            tx_type="PERSONAL_COLLECTION",
+            amount=entry.amount,
+            tx_date=entry.entry_date,
+            status="HELD",
+            description=entry.description[:300],
+            extra={
+                "partyLedgerId": str(entry.pk),
+                "clientName": party.name,
+                "paymentMode": entry.payment_mode,
+                "bankAccount": entry_extra.get("bankAccount") or "",
+            },
+        )
     return PartyLedgerEntrySerializer(entry).data, None
 
 

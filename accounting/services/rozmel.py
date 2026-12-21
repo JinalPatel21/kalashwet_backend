@@ -54,6 +54,10 @@ def build_rozmel_summary(selected_date=None, mode="ALL", date_from=None, date_to
         a = float(row.amount or 0)
         typ = row.transaction_type
         cat = row.category or ""
+        row_extra = row.extra if isinstance(row.extra, dict) else {}
+        # Funds held in or paid from a partner's personal account stay in Partner Khata until settled
+        if row_extra.get("receivedByPartner") or row_extra.get("paidByPartner"):
+            continue
         if a <= 0 or cat in NON_CASH_CATEGORIES:
             continue
         is_credit = typ == "CREDIT" or cat in ("CASH_RECEIVED", "ROZMEL_AAVAK")
@@ -68,6 +72,7 @@ def build_rozmel_summary(selected_date=None, mode="ALL", date_from=None, date_to
                 "date": d,
                 "amount": a,
                 "paymentMode": row.payment_mode or "Cash",
+                "bankAccount": "" if cash(row.payment_mode) else (row_extra.get("bankAccount") or ""),
                 "category": cat or ("Customer Inward" if is_credit else "Party Outward"),
                 "description": row.description,
                 "notes": row.notes,
@@ -76,6 +81,9 @@ def build_rozmel_summary(selected_date=None, mode="ALL", date_from=None, date_to
             (credits if is_credit else debits).append(entry)
 
     for row in Expense.objects.active():
+        row_extra = row.extra if isinstance(row.extra, dict) else {}
+        if row_extra.get("paidByPartner"):
+            continue
         d = row.expense_date.isoformat()
         a = float(row.amount or 0)
         if a > 0:
@@ -84,10 +92,12 @@ def build_rozmel_summary(selected_date=None, mode="ALL", date_from=None, date_to
                 "voucherNo": f"EXP-{str(row.pk)[-6:]}",
                 "source": "OFFICE_EXPENSE",
                 "accountName": row.paid_to or row.title or "Office Expense",
+                "paidTo": row.paid_to or "",
                 "partyType": "EXPENSE",
                 "date": d,
                 "amount": a,
                 "paymentMode": row.payment_mode or "Cash",
+                "bankAccount": "" if cash(row.payment_mode) else (row_extra.get("bankAccount") or ""),
                 "category": f"Expense: {row.category or 'General'}",
                 "description": row.title,
                 "notes": row.notes,
@@ -95,6 +105,7 @@ def build_rozmel_summary(selected_date=None, mode="ALL", date_from=None, date_to
             })
 
     for row in UpadEntry.objects.active():
+        row_extra = row.extra if isinstance(row.extra, dict) else {}
         d = str(row.entry_date or "").split("T")[0]
         a = float(row.amount or 0)
         if a > 0:
@@ -107,6 +118,7 @@ def build_rozmel_summary(selected_date=None, mode="ALL", date_from=None, date_to
                 "date": d,
                 "amount": a,
                 "paymentMode": row.payment_mode or "Cash",
+                "bankAccount": "" if cash(row.payment_mode) else (row_extra.get("bankAccount") or ""),
                 "category": row.upad_type,
                 "description": row.purpose,
                 "notes": row.notes,

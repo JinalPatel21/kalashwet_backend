@@ -3,22 +3,27 @@
 The email says: your order number, the advance you paid, and an estimate for
 each piece (photo, weight, purity, diamonds and the approximate price).
 """
+import io
 import logging
-import mimetypes
+import re
 from datetime import datetime
 from decimal import Decimal, InvalidOperation
 from email.mime.image import MIMEImage
+from urllib.parse import unquote
 
 from django.conf import settings
 from django.contrib.staticfiles import finders
+from django.core.exceptions import ValidationError
 from django.core.files.storage import default_storage
 from django.core.mail import EmailMultiAlternatives, get_connection
+from django.core.validators import validate_email
 from django.template.loader import render_to_string
 from django.utils import timezone
 
 logger = logging.getLogger(__name__)
 
-MAX_PHOTO_BYTES = 3 * 1024 * 1024
+MAX_PHOTO_BYTES = 15 * 1024 * 1024
+PHOTO_SIZE = (600, 600)
 
 
 def _num(value):
@@ -58,18 +63,30 @@ def _pretty_date(raw):
         return text
 
 
-def _photo_bytes(url):
-    """Read an order photo saved under MEDIA_URL so it can travel inside the email."""
-    url = str(url or "")
+def _photo_jpeg(url):
+    """Read an order photo saved under MEDIA_URL as a small JPEG.
+
+    Some mail programs (Outlook) cannot show WebP, and full photos are heavy.
+    """
+    url = str(url or "").split("?", 1)[0]
     media_url = settings.MEDIA_URL or "/media/"
-    if media_url in url:
-        name = url.split(media_url, 1)[1]
-    else:
+    if media_url not in url:
         return None
+    name = unquote(url.split(media_url, 1)[1])
     try:
+        from PIL import Image, ImageOps
+
         with default_storage.open(name, "rb") as handle:
             data = handle.read(MAX_PHOTO_BYTES + 1)
-        return data if data and len(data) <= MAX_PHOTO_BYTES else None
+        if not data or len(data) > MAX_PHOTO_BYTES:
+            return None
+        photo = ImageOps.exif_transpose(Image.open(io.BytesIO(data))).convert("RGBA")
+        photo.thumbnail(PHOTO_SIZE)
+        flat = Image.new("RGB", photo.size, "white")
+        flat.paste(photo, mask=photo.getchannel("A"))
+        out = io.BytesIO()
+        flat.save(out, "JPEG", quality=82)
+        return out.getvalue()
     except Exception:
         logger.info("Order email: could not read photo %s", name)
         return None
@@ -97,29 +114,89 @@ def _connection():
 
 
 def order_recipient(order):
+    """The email on the order, else the one saved for a customer with the same phone."""
     meta = order.metadata or {}
-    return (order.customer_email or (meta.get("customer") or {}).get("email") or "").strip()
+    email = str(order.customer_email or (meta.get("customer") or {}).get("email") or "").strip()
+    if email:
+        return email
+    phone = re.sub(r"\D", "", order.customer_phone or "")[-10:]
+    if len(phone) != 10:
+        return ""
+    from crm.models import CustomerProfile
+    from karigar.models import PartyAccount
+
+    found = set()
+    for profile in CustomerProfile.objects.active().filter(phone__endswith=phone).exclude(email=""):
+        found.add(profile.email.strip().lower())
+    for party in PartyAccount.objects.active().filter(phone__endswith=phone, party_type="CUSTOMER"):
+        saved = (party.extra or {}).get("email") or ""
+        if saved:
+            found.add(str(saved).strip().lower())
+    # Two different addresses for one phone: do not guess whose order this is.
+    return found.pop() if len(found) == 1 else ""
+
+
+def _estimate_from_specs(specs, purity):
+    """Same sum as the Orders screen when no price was typed:
+    gold (net weight) + diamonds + making, at today's rates."""
+    from core.services.rates import get_rates_dict
+    from core.services.settings import get_settings_data
+
+    from .utils import _purity_rate
+
+    rates = get_rates_dict()
+    pricing = get_settings_data().get("pricing") or {}
+    net = _num(specs.get("netWeightGrams"))
+    gross = _num(specs.get("grossWeightGrams")) or net
+    stone = str(specs.get("stonePreference") or "").upper()
+    if "NATURAL" in stone:
+        stone_rate = rates.get("naturalDiamondPerCarat")
+    elif any(word in stone for word in ("CVD", "LAB", "HPHT")):
+        stone_rate = rates.get("labGrownPerCarat")
+    else:
+        stone_rate = rates.get("moissanitePerCarat")
+    return (net * _num(_purity_rate(purity, rates))
+            + _num(specs.get("diamondCarats")) * _num(stone_rate)
+            + gross * _num(pricing.get("quotationLabourRatePerGram")))
 
 
 def _context(order):
     from core.services.settings import get_settings_data
+
+    from .utils import advance_amount
 
     meta = order.metadata or {}
     totals = meta.get("totals") or {}
     specs = meta.get("specs") or {}
     company = get_settings_data().get("company") or {}
 
+    financials = meta.get("financials") or {}
+    purity = specs.get("purity") or order.purity or ""
+
+    # Quotation orders list their pieces; the New order form keeps one piece in "specs".
+    raw_items = [it for it in order.items or [] if isinstance(it, dict)]
+    from_form = not raw_items
+    if from_form:
+        raw_items = [{
+            **specs,
+            "description": order.title,
+            "category": specs.get("category") or meta.get("category"),
+            "goldPurity": purity,
+            "metalTone": specs.get("color"),
+            "stoneType": specs.get("stonePreference"),
+        }]
+
     pieces = []
     photos = []
-    for index, raw in enumerate(order.items or []):
-        if not isinstance(raw, dict):
-            continue
+    for index, raw in enumerate(raw_items):
         photo_url = raw.get("imageUrl") or raw.get("image") or raw.get("referenceImage") or ""
+        if not photo_url and len(raw_items) == 1:
+            photo_url = meta.get("image") or meta.get("referenceImage") or ""
         cid = ""
-        data = _photo_bytes(photo_url)
+        data = _photo_jpeg(photo_url)
         if data:
             cid = f"order-photo-{index}"
-            photos.append((cid, data, mimetypes.guess_type(str(photo_url))[0] or "image/jpeg"))
+            photos.append((cid, data))
         diamond_ct = _num(raw.get("diamondCarats"))
         diamond_pcs = int(_num(raw.get("diamondPieces")))
         pieces.append({
@@ -135,13 +212,17 @@ def _context(order):
             "photo_cid": cid,
         })
 
-    estimate = _num(totals.get("finalAmount") or totals.get("grandTotal") or order.total_amount)
+    estimate = (_num(totals.get("finalAmount")) or _num(totals.get("grandTotal"))
+                or _num(order.total_amount) or _num(financials.get("totalAmount")))
     if estimate <= 0:
-        estimate = sum((_num(p.get("totalAmount")) for p in order.items or [] if isinstance(p, dict)), Decimal(0))
-    advance = _num(order.paid_amount or meta.get("advancePaid"))
-    balance = max(Decimal(0), estimate - advance)
+        estimate = sum((_num(it.get("totalAmount")) for it in raw_items), Decimal(0))
+    if estimate <= 0 and from_form:
+        estimate = _estimate_from_specs(specs, purity)
+    advance = _num(advance_amount(order))
+    old_gold = _num(order.old_gold_adjustment)
+    balance = max(Decimal(0), estimate - _num(order.paid_amount) - old_gold)
+    later_paid = max(Decimal(0), _num(order.paid_amount) - advance)
     gst = _num(totals.get("gstAmount") or meta.get("gstAmount"))
-    rate = _num(specs.get("goldRatePerGram"))
 
     customer = meta.get("customer") or {}
     return {
@@ -157,18 +238,26 @@ def _context(order):
         "gst": _rupees(gst) if gst > 0 else "",
         "advance": _rupees(advance),
         "advance_paid": advance > 0,
-        "payment_mode": meta.get("paymentMode") or "",
+        "payment_mode": financials.get("advancePaymentMode") or meta.get("paymentMode") or "",
+        "old_gold": _rupees(old_gold) if old_gold > 0 else "",
+        "later_paid": _rupees(later_paid) if later_paid > 0 else "",
         "balance": _rupees(balance) if estimate > 0 else "",
-        "gold_rate": _rupees(rate) if rate > 0 else "",
-        "notes": meta.get("notes") or "",
     }, photos
 
 
-def send_order_booked_email(order, to=None):
+def send_order_booked_email(order):
     """Send the booking email. Returns (sent, message) and never raises."""
-    recipient = (to or order_recipient(order)).strip()
+    try:
+        recipient = order_recipient(order)
+    except Exception:
+        logger.exception("Could not look up the email for order %s.", order.order_number)
+        recipient = ""
     if not recipient:
-        return False, "This customer has no email address."
+        return False, "No email sent: this customer has no email address."
+    try:
+        validate_email(recipient)
+    except ValidationError:
+        return False, f"No email sent: {recipient} is not a valid email address."
     try:
         context, photos = _context(order)
         subject = f"Your order {order.order_number} is booked"
@@ -183,7 +272,6 @@ def send_order_booked_email(order, to=None):
             connection=connection,
         )
         message.attach_alternative(render_to_string("orders/emails/erp_order_booked.html", context), "text/html")
-        message.mixed_subtype = "related"
 
         logo_path = finders.find("orders/emails/kalashwet-logo.png")
         if logo_path:
@@ -192,11 +280,10 @@ def send_order_booked_email(order, to=None):
             logo.add_header("Content-ID", "<kalashwet-logo>")
             logo.add_header("Content-Disposition", "inline", filename="kalashwet-logo.png")
             message.attach(logo)
-        for cid, data, mime in photos:
-            subtype = mime.split("/", 1)[1] if "/" in mime else "jpeg"
-            image = MIMEImage(data, _subtype=subtype)
+        for cid, data in photos:
+            image = MIMEImage(data, _subtype="jpeg")
             image.add_header("Content-ID", f"<{cid}>")
-            image.add_header("Content-Disposition", "inline", filename=f"{cid}.{subtype}")
+            image.add_header("Content-Disposition", "inline", filename=f"{cid}.jpg")
             message.attach(image)
 
         message.send(fail_silently=False)

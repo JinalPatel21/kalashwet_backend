@@ -307,6 +307,140 @@ class SystemBackupFileView(ERPAPIView):
                             content_type="application/json")
 
 
+class SystemGlobalSearchView(ERPAPIView):
+    """GET /v1/system/search?q=<query>: fast omnibar search across customers, bills, orders, designs, stock & quotes."""
+    permission_classes = [IsAuthenticated, IsERPStaff]
+
+    @staticmethod
+    def _allowed(user, module_key):
+        if user.is_superuser:
+            return True
+        user_perms = perms(role_for(user)) or {}
+        entry = user_perms.get(module_key) or user_perms.get("*") or {}
+        return bool(entry.get("view") or entry.get("manage"))
+
+    def get(self, request):
+        q = str(request.query_params.get("q") or "").strip()
+        if not q:
+            return self.respond({"results": []})
+
+        from django.db.models import Q
+        results = []
+        limit = 5
+
+        if self._allowed(request.user, "KARIGAR"):
+            from karigar.models import PartyAccount
+            parties = list(
+                PartyAccount.objects.active()
+                .filter(Q(name__icontains=q) | Q(firm_name__icontains=q) | Q(phone__icontains=q) | Q(city__icontains=q))
+                .order_by("-updated_at")[:limit]
+            )
+            for p in parties:
+                is_cust = p.party_type == "CUSTOMER"
+                results.append({
+                    "kind": "customer" if is_cust else "party",
+                    "id": str(p.pk),
+                    "title": p.firm_name or p.name,
+                    "subtitle": " • ".join(bit for bit in [
+                        "Customer" if is_cust else p.party_type.replace("_", " ").title(),
+                        p.phone,
+                        p.city,
+                    ] if bit),
+                    "tab": "KARIGAR",
+                    "payload": {"partyId": str(p.pk)},
+                })
+
+        if self._allowed(request.user, "BILLING"):
+            from billing.models import Quotation, TaxInvoice
+            invs = list(
+                TaxInvoice.objects.active()
+                .filter(Q(invoice_number__icontains=q) | Q(order_number__icontains=q) | Q(customer_name__icontains=q) | Q(customer_phone__icontains=q))
+                .order_by("-invoice_date", "-id")[:limit]
+            )
+            for inv in invs:
+                results.append({
+                    "kind": "invoice",
+                    "id": str(inv.pk),
+                    "title": inv.invoice_number,
+                    "subtitle": " • ".join(bit for bit in [
+                        inv.customer_name,
+                        inv.customer_phone,
+                        f"₹{float(inv.total_amount or 0):,.0f}",
+                        inv.payment_status,
+                    ] if bit),
+                    "tab": "BILLING",
+                    "payload": {"invoiceId": str(inv.pk), "invoiceNumber": inv.invoice_number},
+                })
+            if self._allowed(request.user, "QUOTATION"):
+                quotes = list(
+                    Quotation.objects.active()
+                    .filter(Q(quotation_number__icontains=q) | Q(customer_name__icontains=q) | Q(customer_phone__icontains=q))
+                    .order_by("-id")[:limit]
+                )
+                for qt in quotes:
+                    results.append({
+                        "kind": "quotation",
+                        "id": str(qt.pk),
+                        "title": qt.quotation_number,
+                        "subtitle": " • ".join(bit for bit in [qt.customer_name, qt.customer_phone, qt.quotation_date, f"₹{float(qt.total_amount or 0):,.0f}"] if bit),
+                        "tab": "QUOTATION",
+                        "payload": {"quotationNumber": qt.quotation_number},
+                    })
+
+        if self._allowed(request.user, "ORDERS"):
+            from orders.models import ManufacturingOrder
+            ords = list(
+                ManufacturingOrder.objects.active()
+                .filter(Q(order_number__icontains=q) | Q(design_number__icontains=q) | Q(title__icontains=q) | Q(customer_name__icontains=q) | Q(customer_phone__icontains=q))
+                .order_by("-id")[:limit]
+            )
+            for o in ords:
+                results.append({
+                    "kind": "order",
+                    "id": str(o.pk),
+                    "title": o.order_number,
+                    "subtitle": " • ".join(bit for bit in [o.title or o.design_number, o.customer_name, o.customer_phone, o.status] if bit),
+                    "tab": "ORDERS",
+                    "payload": {"orderId": str(o.pk), "orderNumber": o.order_number},
+                })
+
+        if self._allowed(request.user, "VAULT"):
+            from designs.models import Design
+            designs = list(
+                Design.objects.active()
+                .filter(Q(design_number__icontains=q) | Q(title__icontains=q) | Q(category__icontains=q))
+                .order_by("-id")[:limit]
+            )
+            for d in designs:
+                results.append({
+                    "kind": "design",
+                    "id": str(d.pk),
+                    "title": d.design_number,
+                    "subtitle": " • ".join(bit for bit in [d.title, d.category] if bit),
+                    "tab": "VAULT",
+                    "payload": {"designNumber": d.design_number},
+                })
+
+        if self._allowed(request.user, "INVENTORY"):
+            from inventory.models import JewelleryStock
+            stocks = list(
+                JewelleryStock.objects.active()
+                .filter(Q(sku__icontains=q) | Q(tag_number__icontains=q) | Q(title__icontains=q) | Q(hallmark_number__icontains=q) | Q(extra__icontains=q))
+                .order_by("-id")[:limit]
+            )
+            for s in stocks:
+                results.append({
+                    "kind": "stock",
+                    "id": str(s.pk),
+                    "title": f"{s.tag_number or s.sku}",
+                    "subtitle": " • ".join(bit for bit in [s.sku if s.tag_number and s.sku != s.tag_number else "", s.title, s.gold_purity, s.status] if bit),
+                    "tab": "INVENTORY",
+                    "payload": {"stockSearch": s.tag_number or s.sku},
+                })
+
+        return self.respond({"results": results[:25]})
+
+
 class AccessSyncRolesView(ERPAPIView):
     erp_module = "SECURITY"
     erp_permission_key = "SECURITY"

@@ -2,7 +2,7 @@
 {% block content %}
 <p style="margin:0 0 6px;font-size:15px;color:#26364a">Dear {{ customer_name|default:"Customer" }},</p>
 <p style="margin:0 0 20px;font-size:14px;line-height:1.6;color:#4b5b6e">
-  Thank you for your order with {{ shop }}. Your order is booked and we have started work on it.
+  Thank you for your order with {{ shop }}. Your order is booked.
 </p>
 
 <table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="border-collapse:collapse;background:#faf6ee;border:1px solid #eadfc8;border-radius:10px">
@@ -57,12 +57,14 @@
 <table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="border-collapse:collapse;margin-top:8px;font-size:14px;color:#4b5b6e">
   <tr><td style="padding:6px 0">Approx. total{% if gst %} (with GST {{ gst }}){% endif %}</td><td style="padding:6px 0;text-align:right;font-weight:bold;color:#26364a">{{ estimate }}</td></tr>
   {% if advance_paid %}<tr><td style="padding:6px 0">Advance paid</td><td style="padding:6px 0;text-align:right;color:#1f5f43">− {{ advance }}</td></tr>{% endif %}
+  {% if old_gold %}<tr><td style="padding:6px 0">Old gold adjusted</td><td style="padding:6px 0;text-align:right;color:#1f5f43">− {{ old_gold }}</td></tr>{% endif %}
+  {% if later_paid %}<tr><td style="padding:6px 0">Other payments</td><td style="padding:6px 0;text-align:right;color:#1f5f43">− {{ later_paid }}</td></tr>{% endif %}
   <tr><td style="padding:10px 0 6px;border-top:1px solid #e9e4dc;font-weight:bold;color:#26364a">Approx. balance at delivery</td><td style="padding:10px 0 6px;border-top:1px solid #e9e4dc;text-align:right;font-size:18px;font-weight:bold;color:#6e5225">{{ balance }}</td></tr>
 </table>
 {% endif %}
 
 <p style="margin:18px 0 0;padding:12px 14px;background:#f7f7f5;border-radius:8px;font-size:12px;line-height:1.6;color:#6b7a8c">
-  This is an estimate. The final bill depends on the actual weight of the finished piece{% if gold_rate %} and the gold rate on the day of billing (today’s rate used: {{ gold_rate }}/g, 24K){% else %} and the gold rate on the day of billing{% endif %}.
+  This is an estimate. The final bill depends on the actual weight of the finished piece and the metal rate on the day of billing.
 </p>
 
 {% if shop_phone or shop_email %}

@@ -10,6 +10,7 @@ class Expense(ActiveModel):
     payment_mode = models.CharField(max_length=60, blank=True, default="Cash")
     paid_to = models.CharField(max_length=180, blank=True, default="Vendor")
     notes = models.TextField(blank=True, default="")
+    extra = models.JSONField(default=dict, blank=True)
 
     class Meta:
         ordering = ["-expense_date", "-created_at"]

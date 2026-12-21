@@ -220,7 +220,11 @@ def _compute_order_pure_gold(instance, workflow):
     pct_dec = (
         resolve_purity_percentage(factory_data.get("returnedPurityPercentage"))
         if factory_data.get("returnedPurityPercentage") not in (None, "")
-        else resolve_purity_percentage(purity_label, default="75")
+        else (
+            resolve_purity_percentage(specs.get("purityPercentage"))
+            if specs.get("purityPercentage") not in (None, "")
+            else resolve_purity_percentage(purity_label, default="75")
+        )
     )
     pct_val = float(pct_dec or Decimal("75"))
     raw_wt = _finite(
@@ -356,8 +360,7 @@ class ERPOrdersView(ERPAPIView):
             instance = find_manufacturing_order(pk)
             if not instance:
                 return self.error("Order not found.", 404)
-            to = str((request.data or {}).get("email") or "").strip() or None
-            sent, message = send_order_booked_email(instance, to=to)
+            sent, message = send_order_booked_email(instance)
             if not sent:
                 return self.error(message, 400)
             return self.respond(order_payload(instance), message, emailSent=True)
@@ -376,10 +379,9 @@ class ERPOrdersView(ERPAPIView):
         email_note = ""
         email_sent = False
         if (request.data or {}).get("sendEmail", True) not in (False, "false", "0", 0):
-            from .erp_emails import order_recipient, send_order_booked_email
+            from .erp_emails import send_order_booked_email
 
-            if order_recipient(instance):
-                email_sent, email_note = send_order_booked_email(instance)
+            email_sent, email_note = send_order_booked_email(instance)
         payload = order_payload(instance)
         message = f"Order created. {email_note}".strip()
         return self.respond(payload, message, 201, order=payload, emailSent=email_sent)
@@ -454,7 +456,7 @@ class ERPOrdersView(ERPAPIView):
         tunch_val = (
             float(ret_purity_pct)
             if ret_purity_pct not in (None, "")
-            else float(factory_data.get("returnedPurityPercentage") or 0)
+            else float(factory_data.get("returnedPurityPercentage") or meta_specs.get("purityPercentage") or 0)
         )
         built_items = build_invoice_items_from_order(instance)
         item_info = built_items[0] if built_items else {}
@@ -1069,24 +1071,35 @@ class ERPOrdersView(ERPAPIView):
                 voucher=voucher,
             )
         elif action == "collect-payment":
+            from accounting.models import PartnerTransaction
+            from orders.utils import _resolve_partner_name
+
             amount = _finite(body.get("amount", 0) or 0)
             if amount <= 0:
                 return self.error("Payment amount must be greater than zero.")
             if _finite(instance.total_amount) > 0 and amount > _finite(instance.balance_due) + 0.005:
                 return self.error(f"Payment exceeds the balance due (₹{_finite(instance.balance_due):,.2f}).")
             mode = body.get("paymentMode") or body.get("mode", "Cash")
+            is_cash = "cash" in str(mode).lower()
+            bank_account = "" if is_cash else str(body.get("bankAccount") or "").strip()
+            partner_id, partner_name = _resolve_partner_name(body.get("partnerId"))
             pay_date = str(body.get("date") or date.today().isoformat())[:10]
+            pay_id = make_code("pay")
             payments = list(instance.payments or [])
             payments.append({
-                "id": make_code("pay"),
+                "id": pay_id,
                 "amount": amount,
                 "date": pay_date,
                 "mode": mode,
-                "reference": body.get("reference"),
+                "reference": body.get("paymentRef") or body.get("reference"),
+                **({"partnerId": partner_id, "partnerName": partner_name} if partner_id else {}),
+                **({"bankAccount": bank_account} if bank_account else {}),
             })
             instance.payments = payments
             instance.paid_amount = Decimal(str(_finite(instance.paid_amount) + amount))
             instance.balance_due = Decimal(str(max(0.0, _finite(instance.total_amount) - _finite(instance.paid_amount) - _finite(instance.old_gold_adjustment))))
+            bank_suffix = f" ({bank_account})" if bank_account else ""
+            dest_suffix = f" [via {partner_name}{bank_suffix}]" if partner_name else (f" [{bank_account}]" if bank_account else "")
             PartyLedgerEntry.objects.create(
                 voucher_no=make_code("LED"),
                 entry_date=pay_date,
@@ -1095,10 +1108,32 @@ class ERPOrdersView(ERPAPIView):
                 category="ORDER_PAYMENT",
                 party_name=instance.customer_name or "Customer",
                 party_type="CUSTOMER",
-                description=f"Payment collected for {instance.order_number}",
+                description=f"Payment collected for {instance.order_number}{dest_suffix}",
                 order_id=str(instance.pk),
                 payment_mode=mode,
+                extra={
+                    "bankAccount": bank_account,
+                    "receivedByPartner": partner_id,
+                    "receivedByName": partner_name or "Office / Shop",
+                },
             )
+            if partner_id:
+                PartnerTransaction.objects.create(
+                    partner_id=partner_id,
+                    partner_name=partner_name,
+                    tx_type="PERSONAL_COLLECTION",
+                    amount=Decimal(str(amount)),
+                    tx_date=pay_date,
+                    status="HELD",
+                    description=f"Order payment for #{instance.order_number} ({instance.customer_name or 'Customer'})",
+                    extra={
+                        "orderPaymentId": pay_id,
+                        "orderNumber": instance.order_number,
+                        "paymentMode": mode,
+                        "bankAccount": bank_account,
+                        "clientName": instance.customer_name or "Customer",
+                    },
+                )
 
         instance.workflow = workflow
         instance.save()

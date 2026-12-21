@@ -31,6 +31,39 @@ class InventoryStockView(ERPListCreateAPIView):
     def _pair(self):
         return CATEGORY_MAP[self.category]
 
+    def get_serializer_context(self):
+        ctx = super().get_serializer_context()
+        if self.category in ("diamonds", "bullion"):
+            from operations.models import PurchaseReceipt
+            from operations.purchase_returns import purchase_due
+
+            by_id = {}
+            by_voucher = {}
+            for pur in PurchaseReceipt.objects.active().only(
+                "id", "receipt_number", "receipt_date", "supplier_id", "supplier_name",
+                "total_amount", "paid_amount", "payment_mode", "extra",
+            ):
+                pextra = pur.extra or {}
+                info = {
+                    "purchaseId": str(pur.pk),
+                    "supplierId": str(pur.supplier_id) if pur.supplier_id else "",
+                    "purchaseNumber": pur.receipt_number or "",
+                    "supplierInvoiceNumber": pextra.get("supplierInvoiceNumber") or pur.receipt_number or "",
+                    "purchaseDate": pur.receipt_date or "",
+                    "purchaseTotal": float(pur.total_amount or 0),
+                    "purchasePaid": float(pur.paid_amount or 0),
+                    "purchaseDue": float(purchase_due(pur)),
+                    "purchasePaymentMode": pur.payment_mode or "Unpaid",
+                    "purchaseBankAccount": pextra.get("bankAccount") or "",
+                    "purchasePaidByName": pextra.get("paidByName") or "",
+                    "purchasePaidByPartner": pextra.get("paidByPartner") or "",
+                }
+                by_id[str(pur.pk)] = info
+                if pur.receipt_number:
+                    by_voucher[str(pur.receipt_number).strip().upper()] = info
+            ctx["purchase_lookup"] = {"by_id": by_id, "by_voucher": by_voucher}
+        return ctx
+
     def get_serializer_class(self):
         return self._pair()[1]
 
@@ -60,6 +93,39 @@ class InventoryStockDetailView(ERPRetrieveUpdateDestroyAPIView):
 
     def _pair(self):
         return CATEGORY_MAP[self.category]
+
+    def get_serializer_context(self):
+        ctx = super().get_serializer_context()
+        if self.category in ("diamonds", "bullion"):
+            from operations.models import PurchaseReceipt
+            from operations.purchase_returns import purchase_due
+
+            by_id = {}
+            by_voucher = {}
+            for pur in PurchaseReceipt.objects.active().only(
+                "id", "receipt_number", "receipt_date", "supplier_id", "supplier_name",
+                "total_amount", "paid_amount", "payment_mode", "extra",
+            ):
+                pextra = pur.extra or {}
+                info = {
+                    "purchaseId": str(pur.pk),
+                    "supplierId": str(pur.supplier_id) if pur.supplier_id else "",
+                    "purchaseNumber": pur.receipt_number or "",
+                    "supplierInvoiceNumber": pextra.get("supplierInvoiceNumber") or pur.receipt_number or "",
+                    "purchaseDate": pur.receipt_date or "",
+                    "purchaseTotal": float(pur.total_amount or 0),
+                    "purchasePaid": float(pur.paid_amount or 0),
+                    "purchaseDue": float(purchase_due(pur)),
+                    "purchasePaymentMode": pur.payment_mode or "Unpaid",
+                    "purchaseBankAccount": pextra.get("bankAccount") or "",
+                    "purchasePaidByName": pextra.get("paidByName") or "",
+                    "purchasePaidByPartner": pextra.get("paidByPartner") or "",
+                }
+                by_id[str(pur.pk)] = info
+                if pur.receipt_number:
+                    by_voucher[str(pur.receipt_number).strip().upper()] = info
+            ctx["purchase_lookup"] = {"by_id": by_id, "by_voucher": by_voucher}
+        return ctx
 
     def get_serializer_class(self):
         return self._pair()[1]

@@ -24,6 +24,54 @@ from karigar.serializers import PartyLedgerEntrySerializer
 from karigar.services.upad import remove_upad_ledger, sync_upad_ledger
 
 
+def _sync_expense_partner(expense):
+    """Sync POCKET_EXPENSE in PartnerTransaction when a company expense is paid by a Partner."""
+    extra = dict(expense.extra or {})
+    partner_id = str(extra.get("paidByPartner") or "").strip() if expense.is_active else ""
+    partner_name = str(extra.get("paidByName") or partner_id).strip()
+    existing = list(PartnerTransaction.objects.active().filter(extra__expenseId=str(expense.pk)))
+    if not partner_id or float(expense.amount or 0) <= 0:
+        for ptx in existing:
+            ptx.is_active = False
+            ptx.save(update_fields=["is_active", "updated_at"])
+        return
+
+    for extra_ptx in existing[1:]:
+        extra_ptx.is_active = False
+        extra_ptx.save(update_fields=["is_active", "updated_at"])
+    ptx = existing[0] if existing else None
+    mode_val = expense.payment_mode or "Cash"
+    bank_val = "" if "cash" in mode_val.lower() else str(extra.get("bankAccount") or "").strip()
+    payee = (expense.paid_to or "").strip()
+    desc = f"Expense ({expense.category}): {expense.title}" + (f" — Paid to {payee}" if payee else "")
+    ptx_extra = {
+        "expenseId": str(expense.pk),
+        "paidTo": payee,
+        "category": expense.category,
+        "paymentMode": mode_val,
+        "bankAccount": bank_val,
+    }
+    if ptx is None:
+        PartnerTransaction.objects.create(
+            partner_id=partner_id,
+            partner_name=partner_name,
+            tx_type="POCKET_EXPENSE",
+            amount=expense.amount,
+            tx_date=expense.expense_date.isoformat(),
+            status="HELD",
+            description=desc[:300],
+            extra=ptx_extra,
+        )
+    else:
+        ptx.partner_id = partner_id
+        ptx.partner_name = partner_name
+        ptx.amount = expense.amount
+        ptx.tx_date = expense.expense_date.isoformat()
+        ptx.description = desc[:300]
+        ptx.extra = {**(ptx.extra or {}), **ptx_extra}
+        ptx.save()
+
+
 class ExpensesView(ERPListCreateAPIView):
     erp_module = "expenses"
     erp_permission_key = "EXPENSES"
@@ -49,10 +97,12 @@ class ExpensesView(ERPListCreateAPIView):
         total = queryset.aggregate(total=Sum("amount"))["total"] or 0
         return Response({"success": True, "count": len(rows), "totalExpense": float(total), "data": rows})
 
+    @transaction.atomic
     def create(self, request, *args, **kwargs):
         serializer = self.get_serializer(data=request.data)
         serializer.is_valid(raise_exception=True)
         expense = serializer.save()
+        _sync_expense_partner(expense)
         return self.respond(self.get_serializer(expense).data, "Expense recorded successfully", 201)
 
 
@@ -74,17 +124,21 @@ class ExpenseDetailView(ERPRetrieveUpdateDestroyAPIView):
     def retrieve(self, request, *args, **kwargs):
         return self.respond(self.get_serializer(self.get_object()).data)
 
+    @transaction.atomic
     def update(self, request, *args, **kwargs):
         instance = self.get_object()
         serializer = self.get_serializer(instance, data=request.data, partial=True)
         serializer.is_valid(raise_exception=True)
         updated = serializer.save()
+        _sync_expense_partner(updated)
         return self.respond(self.get_serializer(updated).data, "Expense updated successfully")
 
+    @transaction.atomic
     def destroy(self, request, *args, **kwargs):
         instance = self.get_object()
         instance.is_active = False
         instance.save(update_fields=["is_active", "updated_at"])
+        _sync_expense_partner(instance)
         return self.respond(message="Expense deleted")
 
 
@@ -303,6 +357,9 @@ class RozmelEntryDetailView(ERPRetrieveUpdateDestroyAPIView):
         )
         meta = dict(order.metadata or {})
         if category == "ORDER_ADVANCE":
+            if removed:
+                from accounting.models import PartnerTransaction
+                PartnerTransaction.objects.active().filter(extra__orderAdvanceId=str(order.pk)).update(is_active=False)
             for box_key in ("financials", "pricing"):
                 if isinstance(meta.get(box_key), dict):
                     box = dict(meta[box_key])
@@ -373,10 +430,13 @@ class RozmelEntryDetailView(ERPRetrieveUpdateDestroyAPIView):
                 "paidTo": raw.get("accountName") or raw.get("paidTo") or instance.paid_to,
                 "paymentMode": raw.get("paymentMode") or instance.payment_mode,
                 "notes": raw.get("notes", instance.notes),
+                **({"bankAccount": raw.get("bankAccount")} if "bankAccount" in raw else {}),
+                **({"partnerId": raw.get("partnerId")} if "partnerId" in raw else {}),
             }
             serializer = ExpenseSerializer(instance, data=exp_payload, partial=True)
             serializer.is_valid(raise_exception=True)
             updated = serializer.save()
+            _sync_expense_partner(updated)
             return self.respond(ExpenseSerializer(updated).data, "Rozmel expense entry updated.")
 
         if source == "UPAD_DRAWINGS":
@@ -388,6 +448,7 @@ class RozmelEntryDetailView(ERPRetrieveUpdateDestroyAPIView):
                 "paymentMode": raw.get("paymentMode") or instance.payment_mode,
                 "purpose": raw.get("description") or raw.get("purpose") or instance.purpose,
                 "notes": raw.get("notes", instance.notes),
+                **({"bankAccount": raw.get("bankAccount")} if "bankAccount" in raw else {}),
             }
             serializer = UpadEntrySerializer(instance, data=upad_payload, partial=True)
             serializer.is_valid(raise_exception=True)
@@ -399,7 +460,11 @@ class RozmelEntryDetailView(ERPRetrieveUpdateDestroyAPIView):
             entry_serializer = RozmelEntrySerializer(data=raw)
             entry_serializer.is_valid(raise_exception=True)
             for k, v in entry_serializer.validated_data.items():
-                if k != "voucher_no":
+                if k == "extra":
+                    instance.extra = {**(instance.extra or {}), **(v or {})}
+                    if "cash" in str(raw.get("paymentMode") or "").lower():
+                        instance.extra["bankAccount"] = ""
+                elif k != "voucher_no":
                     setattr(instance, k, v)
             instance.save()
             return self.respond(self.get_serializer(instance).data, "Rozmel entry updated.")
@@ -415,6 +480,10 @@ class RozmelEntryDetailView(ERPRetrieveUpdateDestroyAPIView):
         instance.entry_date = str(raw.get("date") or instance.entry_date)
         instance.party_name = str(raw.get("accountName") or raw.get("partyName") or instance.party_name)
         instance.payment_mode = str(raw.get("paymentMode") or instance.payment_mode)
+        if "bankAccount" in raw or "paymentMode" in raw:
+            extra = dict(instance.extra or {})
+            extra["bankAccount"] = "" if "cash" in instance.payment_mode.lower() else str(raw.get("bankAccount") or extra.get("bankAccount") or "").strip()
+            instance.extra = extra
         instance.description = str(raw.get("description") if raw.get("description") is not None else instance.description)
         instance.notes = str(raw.get("notes") if raw.get("notes") is not None else instance.notes)
         instance.amount = new_amount
@@ -432,6 +501,7 @@ class RozmelEntryDetailView(ERPRetrieveUpdateDestroyAPIView):
         if source == "OFFICE_EXPENSE":
             instance.is_active = False
             instance.save(update_fields=["is_active", "updated_at"])
+            _sync_expense_partner(instance)
             return self.respond(message="Expense entry deleted.")
 
         if source == "UPAD_DRAWINGS":

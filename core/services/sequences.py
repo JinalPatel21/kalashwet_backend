@@ -92,8 +92,12 @@ def _seed_document_code(tag, head):
     """Inspect historical rows for the given short tag so numbering continues smoothly."""
     if tag == "ORD":
         from orders.models import ManufacturingOrder
-        vals = ManufacturingOrder.objects.filter(order_number__startswith=head).values_list("order_number", flat=True)
-        return _max_numeric_suffix(vals, head)
+        vals = list(ManufacturingOrder.objects.values_list("order_number", flat=True))
+        brand = company_short_code()
+        return max(
+            _max_numeric_suffix(vals, head),
+            _max_numeric_suffix(vals, f"{brand}-ORD-"),
+        )
     if tag == "DIA":
         from inventory.models import DiamondLot
         vals = DiamondLot.objects.filter(lot_number__startswith=head).values_list("lot_number", flat=True)
@@ -122,10 +126,10 @@ def _seed_document_code(tag, head):
 
 
 def next_document_code(prefix):
-    """Sequential document code: <BRAND>-<TAG>-001 (e.g. KW-ORD-001, KW-DIA-001, KW-BUL-001)."""
+    """Sequential document code: <BRAND>-<TAG>-001 (or <BRAND>-001 for manufacturing orders)."""
     brand = company_short_code()
     tag = _code_tag(prefix)
-    head = f"{brand}-{tag}-"
+    head = f"{brand}-" if tag == "ORD" else f"{brand}-{tag}-"
 
     def seed():
         return _seed_document_code(tag, head)
@@ -171,10 +175,15 @@ def next_order_number():
 def note_used_code(code):
     """A code saved from outside next_document_code (typed, or worked out on screen):
     move its counter past it, so the server never hands the same number out again."""
-    match = re.match(r"^([A-Z0-9]{1,6})-([A-Z0-9]{1,6})-(\d{1,9})$", str(code or "").strip().upper())
-    if not match:
-        return
-    brand, tag, number = match.group(1), match.group(2), int(match.group(3))
+    raw = str(code or "").strip().upper()
+    match = re.match(r"^([A-Z0-9]{1,6})-([A-Z0-9]{1,6})-(\d{1,9})$", raw)
+    if match:
+        brand, tag, number = match.group(1), match.group(2), int(match.group(3))
+    else:
+        short_match = re.match(r"^([A-Z0-9]{1,6})-(\d{1,9})$", raw)
+        if not short_match:
+            return
+        brand, tag, number = short_match.group(1), "ORD", int(short_match.group(2))
     key = f"doc:{brand}:{tag}"
     with transaction.atomic():
         row = DocumentSequence.objects.select_for_update().filter(key=key).first()

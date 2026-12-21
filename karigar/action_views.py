@@ -57,6 +57,8 @@ class PartyLedgerAliasView(ERPAPIView):
             return self.error("Ledger entry not found.", 404)
         instance.is_active = False
         instance.save(update_fields=["is_active", "updated_at"])
+        from accounting.models import PartnerTransaction
+        PartnerTransaction.objects.active().filter(extra__partyLedgerId=str(instance.pk)).update(is_active=False)
         return self.respond(message="Ledger entry deleted.")
 
 

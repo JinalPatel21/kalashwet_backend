@@ -1,4 +1,4 @@
-Dear {{ customer_name|default:"Customer" }},
+{% autoescape off %}Dear {{ customer_name|default:"Customer" }},
 
 Thank you for your order with {{ shop }}. Your order is booked.
 
@@ -15,9 +15,11 @@ ESTIMATE
   Approx. price: {{ p.price }}{% endif %}
 {% endfor %}{% if estimate %}
 Approx. total{% if gst %} (with GST {{ gst }}){% endif %}: {{ estimate }}{% if advance_paid %}
-Advance paid: {{ advance }}{% endif %}
+Advance paid: {{ advance }}{% endif %}{% if old_gold %}
+Old gold adjusted: {{ old_gold }}{% endif %}{% if later_paid %}
+Other payments: {{ later_paid }}{% endif %}
 Approx. balance at delivery: {{ balance }}{% endif %}
 
-This is an estimate. The final bill depends on the actual weight of the finished piece and the gold rate on the day of billing.
+This is an estimate. The final bill depends on the actual weight of the finished piece and the metal rate on the day of billing.
 {% if shop_phone %}
-Questions? Call us at {{ shop_phone }} and mention order {{ order_number }}.{% endif %}
+Questions? Call us at {{ shop_phone }} and mention order {{ order_number }}.{% endif %}{% endautoescape %}

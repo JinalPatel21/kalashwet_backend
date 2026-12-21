@@ -210,9 +210,17 @@ class QuotationConversionView(ERPAPIView):
             return self.error(error, 409)
         if not order:
             return self.error("Quotation not found.", 404)
+        # Saved by now: email the customer their order number, advance and estimate.
+        from orders.erp_emails import send_order_booked_email
+        from orders.utils import find_manufacturing_order, order_payload
+
+        saved_order = find_manufacturing_order(order["id"])
+        email_sent, email_note = send_order_booked_email(saved_order)
+        order = order_payload(saved_order)
         return Response({
             "success": True,
-            "message": "Quotation converted to manufacturing order.",
+            "message": f"Order {order['orderNumber']} created from the quotation. {email_note}".strip(),
+            "emailSent": email_sent,
             "quotation": quotation,
             "order": order,
             "data": order,

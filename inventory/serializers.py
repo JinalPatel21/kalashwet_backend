@@ -143,6 +143,14 @@ class BullionStockSerializer(_ExtraMixin, serializers.ModelSerializer):
                 validated["extra"] = {**(getattr(self.instance, "extra", None) or {}), **extra, **info}
         return validated
 
+    def _purchase_info(self, instance, merged):
+        lookup = self.context.get("purchase_lookup")
+        if not isinstance(lookup, dict):
+            return None
+        pid = str(merged.get("purchaseId") or "")
+        vno = str(merged.get("voucherNumber") or instance.voucher_number or "").strip().upper()
+        return lookup.get("by_id", {}).get(pid) or lookup.get("by_voucher", {}).get(vno)
+
     def validate(self, attrs):
         attrs = super().validate(attrs)
         model = self.Meta.model
@@ -175,6 +183,9 @@ class BullionStockSerializer(_ExtraMixin, serializers.ModelSerializer):
             from core.services.settings import tax_value
             merged["hsnCode"] = str(tax_value("hsnSilverBullion" if str(instance.metal or "").upper() == "SILVER" else "hsnGoldBullion",
                                               self.context.get("settings_data")))
+        pinfo = self._purchase_info(instance, merged)
+        if pinfo:
+            merged.update(pinfo)
         return merged
 
 
@@ -244,6 +255,13 @@ class DiamondLotSerializer(_ExtraMixin, serializers.ModelSerializer):
             "totalLotValue",
             round(float(merged.get("totalCarats") or 0) * float(merged.get("ratePerCarat") or 0), 2),
         )
+        lookup = self.context.get("purchase_lookup")
+        if isinstance(lookup, dict):
+            pid = str(merged.get("purchaseId") or "")
+            vno = str(merged.get("voucherNumber") or instance.voucher_number or "").strip().upper()
+            pinfo = lookup.get("by_id", {}).get(pid) or lookup.get("by_voucher", {}).get(vno)
+            if pinfo:
+                merged.update(pinfo)
         return merged
 
 

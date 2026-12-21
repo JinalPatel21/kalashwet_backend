@@ -58,6 +58,9 @@ def summarize_upad_rows(rows, *, today=None):
 
 def sync_upad_ledger(upad_obj):
     party_type = "PARTNER" if upad_obj.upad_type == "PARTNER_DRAWINGS" else "STAFF"
+    mode = upad_obj.payment_mode or "Cash"
+    upad_extra = dict(upad_obj.extra or {})
+    bank_acc = "" if "cash" in mode.lower() else str(upad_extra.get("bankAccount") or "").strip()
     PartyLedgerEntry.objects.update_or_create(
         voucher_no=upad_obj.voucher_no,
         defaults={
@@ -67,9 +70,10 @@ def sync_upad_ledger(upad_obj):
             "category": "UPAD_DRAWINGS",
             "transaction_type": "DEBIT",
             "amount": upad_obj.amount,
-            "payment_mode": upad_obj.payment_mode or "Cash",
+            "payment_mode": mode,
             "description": f"{upad_obj.upad_type}: {upad_obj.person_name} [{upad_obj.purpose}]",
             "notes": upad_obj.notes or "",
+            "extra": {"bankAccount": bank_acc} if bank_acc else {},
             "is_active": upad_obj.is_active,
         },
     )

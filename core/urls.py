@@ -15,6 +15,7 @@ from core.views import (
     SystemBackupScheduleView,
     SystemBackupView,
     SystemFinancialYearCloseView,
+    SystemGlobalSearchView,
     SystemResetView,
     SystemRestoreView,
 )
@@ -48,6 +49,7 @@ rates_urlpatterns = [
 system_urlpatterns = [
     path("audit", SystemAuditView.as_view(), name="erp-system-audit"),
     path("activity", SystemActivityView.as_view(), name="erp-system-activity"),
+    path("search", SystemGlobalSearchView.as_view(), name="erp-system-search"),
     path("backup", SystemBackupView.as_view(), name="erp-system-backup"),
     path("backup-schedule", SystemBackupScheduleView.as_view(), name="erp-system-backup-schedule"),
     path("backup-files/<str:name>", SystemBackupFileView.as_view(), name="erp-system-backup-file"),

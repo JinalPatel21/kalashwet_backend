@@ -167,7 +167,7 @@ def convert_quotation(quotation_id, payload):
         "designNumber": lead_item.get("designNumber") or q_data.get("designNumber") or "",
         "specs": quoted_specs,
         **body,
-        "orderNumber": body.get("orderNumber") or make_code("KS-ORD"),
+        "orderNumber": body.get("orderNumber") or make_code("ORD"),
         "status": "BOOKED",
         "sourceQuotationId": str(quotation.pk),
     })

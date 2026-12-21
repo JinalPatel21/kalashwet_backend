@@ -173,6 +173,7 @@ def operations_desk():
     return {
         "branches": BranchSerializer(Branch.objects.active(), many=True).data,
         "suppliers": SupplierSerializer(Supplier.objects.active(), many=True).data,
+        "supplierPayments": SupplierPaymentSerializer(SupplierPayment.objects.active(), many=True).data,
         "purchaseOrders": PurchaseOrderSerializer(PurchaseOrder.objects.active(), many=True).data,
         "purchases": PurchaseReceiptSerializer(PurchaseReceipt.objects.active(), many=True).data,
         "returns": SalesReturnSerializer(SalesReturn.objects.active(), many=True).data,
@@ -251,60 +252,86 @@ def _purchase_summary(items, silver=None):
 
 def post_purchase_to_party(receipt):
     """Show a purchase bill (and what was paid with it) in the supplier's
-    khata / Full Passbook. Safe to call twice."""
+    khata / Full Passbook and Shop Cashbook (or Partner Khata when paid by a Partner). Safe to call twice."""
     party = party_for_supplier(receipt.supplier)
-    if not party:
-        return None
     voucher = f"PUR-{receipt.receipt_number}-{receipt.pk}"
-    if PartyLedgerEntry.objects.filter(voucher_no=voucher).exists():
-        return None
-    silver_lines = []
-    carats, pieces, grams, summary = _purchase_summary(receipt.items, silver=silver_lines)
-    silver_grams = sum(silver_lines, Decimal("0"))
-    # A silver-only bill goes on the dealer's silver balance; with gold too, gold is the weight shown.
-    metal = "SILVER" if silver_grams > 0 and grams <= 0 else "GOLD"
-    if metal == "SILVER":
-        grams = silver_grams
-    tax = _to_float((receipt.extra or {}).get("taxAmount"))
-    gst_pct = (receipt.extra or {}).get("gstPercent")
-    tax_text = f" + GST{f' {gst_pct}%' if gst_pct not in (None, '') else ''} ₹{tax:,.2f}" if tax else ""
-    entry = PartyLedgerEntry.objects.create(
-        voucher_no=voucher,
-        party=party,
-        party_name=party.name,
-        party_type=party.party_type,
-        entry_date=str(receipt.receipt_date or _today_str())[:10],
-        category="PURCHASE_BILL",
-        transaction_type="CREDIT",
-        amount=receipt.total_amount,
-        gold_weight_grams=grams,
-        metal=metal,
-        diamond_carats=carats,
-        diamond_pieces=pieces,
-        payment_mode="Purchase Bill",
-        description=f"Purchase bill {receipt.receipt_number}: {summary}{tax_text}"[:300],
-        extra={"purchaseId": str(receipt.pk), "receiptNumber": receipt.receipt_number, "taxAmount": tax, "gstPercent": gst_pct,
-               "silverGrams": float(silver_grams)},
-    )
-    if receipt.paid_amount and receipt.paid_amount > 0:
-        PartyLedgerEntry.objects.create(
-            voucher_no=f"{voucher}-PAID",
+    extra = dict(receipt.extra or {})
+    entry_date = str(receipt.receipt_date or _today_str())[:10]
+    entry = None
+
+    if party and not PartyLedgerEntry.objects.filter(voucher_no=voucher).exists():
+        silver_lines = []
+        carats, pieces, grams, summary = _purchase_summary(receipt.items, silver=silver_lines)
+        silver_grams = sum(silver_lines, Decimal("0"))
+        # A silver-only bill goes on the dealer's silver balance; with gold too, gold is the weight shown.
+        metal = "SILVER" if silver_grams > 0 and grams <= 0 else "GOLD"
+        if metal == "SILVER":
+            grams = silver_grams
+        tax = _to_float(extra.get("taxAmount"))
+        gst_pct = extra.get("gstPercent")
+        tax_text = f" + GST{f' {gst_pct}%' if gst_pct not in (None, '') else ''} ₹{tax:,.2f}" if tax else ""
+        entry = PartyLedgerEntry.objects.create(
+            voucher_no=voucher,
             party=party,
             party_name=party.name,
             party_type=party.party_type,
-            entry_date=entry.entry_date,
+            entry_date=entry_date,
+            category="PURCHASE_BILL",
+            transaction_type="CREDIT",
+            amount=receipt.total_amount,
+            gold_weight_grams=grams,
+            metal=metal,
+            diamond_carats=carats,
+            diamond_pieces=pieces,
+            payment_mode="Purchase Bill",
+            description=f"Purchase bill {receipt.receipt_number}: {summary}{tax_text}"[:300],
+            extra={"purchaseId": str(receipt.pk), "receiptNumber": receipt.receipt_number, "taxAmount": tax, "gstPercent": gst_pct,
+                   "silverGrams": float(silver_grams)},
+        )
+
+    paid_voucher = f"{voucher}-PAID"
+    if receipt.paid_amount and receipt.paid_amount > 0 and not PartyLedgerEntry.objects.filter(voucher_no=paid_voucher).exists():
+        is_dia = "diamond" in str(receipt.category or "").lower()
+        sup_name = (party.name if party else (receipt.supplier_name or "Supplier"))
+        sup_type = (party.party_type if party else ("DIAMOND_SUPPLIER" if is_dia else "BULLION_SUPPLIER"))
+        partner_id = str(extra.get("paidByPartner") or "").strip()
+        partner_name = str(extra.get("paidByName") or "").strip()
+        bank_account = "" if "cash" in str(receipt.payment_mode or "Cash").lower() else str(extra.get("bankAccount") or "").strip()
+        pay_mode = receipt.payment_mode if str(receipt.payment_mode or "").lower() != "unpaid" else "Cash"
+        paid_desc = f"Paid with purchase bill {receipt.receipt_number}"
+        if partner_name:
+            paid_desc += f" (Paid by {partner_name})"
+        PartyLedgerEntry.objects.create(
+            voucher_no=paid_voucher,
+            party=party,
+            party_name=sup_name,
+            party_type=sup_type,
+            entry_date=entry_date,
             category="SUPPLIER_PAYMENT",
             transaction_type="DEBIT",
             amount=receipt.paid_amount,
-            payment_mode=receipt.payment_mode or "Cash",
-            description=f"Paid with purchase bill {receipt.receipt_number}",
-            extra={"purchaseId": str(receipt.pk)},
+            payment_mode=pay_mode or "Cash",
+            description=paid_desc[:300],
+            extra={
+                "purchaseId": str(receipt.pk),
+                "receiptNumber": receipt.receipt_number,
+                "bankAccount": bank_account,
+                "paidByPartner": partner_id,
+                "paidByName": partner_name,
+            },
         )
     return entry
 
 
 def _create_purchase_stock_items(receipt, items):
     cat = (receipt.category or "jewellery").lower()
+    r_extra = receipt.extra or {}
+    stock_purchase_meta = {
+        "purchaseId": str(receipt.pk),
+        **({"paidByPartner": r_extra["paidByPartner"]} if r_extra.get("paidByPartner") else {}),
+        **({"paidByName": r_extra["paidByName"]} if r_extra.get("paidByName") else {}),
+        **({"bankAccount": r_extra["bankAccount"]} if r_extra.get("bankAccount") else {}),
+    }
     created_ids = []
     for raw in items:
         if not isinstance(raw, dict):
@@ -312,6 +339,14 @@ def _create_purchase_stock_items(receipt, items):
         item_cat = (raw.get("category") or cat).lower()
         if item_cat in ("bullion", "gold", "silver"):
             is_silver = _is_silver_line({**raw, "category": item_cat})
+            bar_extra = {
+                **stock_purchase_meta,
+                **market_discount_extra(
+                    raw.get("weightGrams") or raw.get("weight_grams"),
+                    raw.get("ratePerGram") or raw.get("rate_per_gram"),
+                    raw.get("marketRatePerGram"),
+                ),
+            }
             stock = BullionStock.objects.create(
                 batch_number=_free_code(BullionStock, "batch_number", raw.get("batchNumber") or raw.get("batch_number"), "Batch number") or make_code("SLV" if is_silver else "BULL"),
                 barcode=raw.get("barcode") or "",
@@ -327,12 +362,8 @@ def _create_purchase_stock_items(receipt, items):
                 voucher_number=receipt.receipt_number,
                 location=raw.get("location") or "Main Safe Vault",
                 status="IN_STOCK",
-                # Market rate vs bill rate: the supplier's discount on this bar.
-                extra=market_discount_extra(
-                    raw.get("weightGrams") or raw.get("weight_grams"),
-                    raw.get("ratePerGram") or raw.get("rate_per_gram"),
-                    raw.get("marketRatePerGram"),
-                ),
+                # Market rate vs bill rate: plus linked purchase bill metadata.
+                extra=bar_extra,
             )
             StockMovement.objects.create(
                 category="bullion",
@@ -364,6 +395,7 @@ def _create_purchase_stock_items(receipt, items):
                 voucher_number=receipt.receipt_number,
                 location=raw.get("location") or "Diamond Safe",
                 status="IN_STOCK",
+                extra=dict(stock_purchase_meta),
             )
             StockMovement.objects.create(
                 category="diamonds",
@@ -474,18 +506,35 @@ def create_operations_resource(resource, payload):
         return PurchaseOrderSerializer(obj).data
 
     if resource == "purchases":
+        from accounting.models import PartnerTransaction
+        from orders.utils import _resolve_partner_name
+
         supplier = _get_object_by_pk(Supplier, data.get("supplierId") or data.get("supplier_id") or "")
         if supplier:
             supplier = Supplier.objects.select_for_update().get(pk=supplier.pk)
         po = _get_object_by_pk(PurchaseOrder, data.get("purchaseOrderId") or data.get("purchase_order_id") or "")
         total_amount = _to_dec(data.get("totalAmount") or data.get("total_amount") or data.get("total") or 0)
         paid_amount = _to_dec(data.get("paidAmount") or data.get("paid_amount") or 0)
+        raw_mode = str(data.get("paymentMode") or data.get("payment_mode") or "").strip()
+        if paid_amount > 0:
+            pay_mode = "Cash" if not raw_mode or raw_mode.lower() == "unpaid" else raw_mode
+            partner_id, partner_name = _resolve_partner_name(data.get("partnerId") or data.get("paidByPartner"))
+            bank_account = "" if "cash" in pay_mode.lower() else str(data.get("bankAccount") or "").strip()
+        else:
+            pay_mode = raw_mode or "Unpaid"
+            partner_id, partner_name, bank_account = "", "", ""
+
         extra = dict(data.get("extra") or {})
         if data.get("supplierInvoiceNumber"):
             extra["supplierInvoiceNumber"] = data["supplierInvoiceNumber"]
         for key in ("taxAmount", "gstPercent", "subtotal"):
             if data.get(key) not in (None, ""):
                 extra[key] = data[key]
+        if paid_amount > 0:
+            extra["paidByPartner"] = partner_id
+            extra["paidByName"] = partner_name
+            extra["bankAccount"] = bank_account
+
         raw_lines = data.get("lines") if isinstance(data.get("lines"), list) else None
         raw_items = data.get("items") if isinstance(data.get("items"), list) else None
         items_list = raw_items or [
@@ -501,7 +550,7 @@ def create_operations_resource(resource, payload):
             receipt_date=data.get("receiptDate") or data.get("receipt_date") or data.get("date") or _today_str(),
             total_amount=total_amount,
             paid_amount=paid_amount,
-            payment_mode=data.get("paymentMode") or data.get("payment_mode") or "Bank Transfer",
+            payment_mode=pay_mode,
             items=items_list,
             notes=data.get("notes") or "",
             extra=extra,
@@ -518,6 +567,23 @@ def create_operations_resource(resource, payload):
             extra["createdStockIds"] = created_stock_ids
             receipt.extra = extra
             receipt.save(update_fields=["extra", "updated_at"])
+        if paid_amount > 0 and partner_id:
+            PartnerTransaction.objects.create(
+                partner_id=partner_id,
+                partner_name=partner_name,
+                tx_type="POCKET_EXPENSE",
+                amount=paid_amount,
+                tx_date=receipt.receipt_date,
+                status="HELD",
+                description=f"Purchase bill {receipt.receipt_number} paid to {receipt.supplier_name or 'Supplier'}"[:300],
+                extra={
+                    "purchaseId": str(receipt.pk),
+                    "receiptNumber": receipt.receipt_number,
+                    "supplierName": receipt.supplier_name,
+                    "paymentMode": pay_mode,
+                    "bankAccount": bank_account,
+                },
+            )
         post_purchase_to_party(receipt)
         return PurchaseReceiptSerializer(receipt).data
 
@@ -920,6 +986,8 @@ def _reverse_purchase_bill(receipt):
     PartyLedgerEntry.objects.active().filter(
         Q(extra__purchaseId=str(receipt.pk)) | Q(voucher_no__in=[f"PUR-{receipt.receipt_number}-{receipt.pk}", f"PUR-{receipt.receipt_number}-{receipt.pk}-PAID"])
     ).update(is_active=False)
+    from accounting.models import PartnerTransaction
+    PartnerTransaction.objects.active().filter(extra__purchaseId=str(receipt.pk)).update(is_active=False)
 
     if receipt.purchase_order_id:
         po = PurchaseOrder.objects.active().filter(pk=receipt.purchase_order_id).first()
@@ -967,6 +1035,9 @@ def update_item_huid(category, pk, payload):
 
 @transaction.atomic
 def record_supplier_payment(supplier_pk, payload):
+    from accounting.models import PartnerTransaction
+    from orders.utils import _resolve_partner_name
+
     if not str(supplier_pk).isdigit():
         return None
     supplier = Supplier.objects.active().select_for_update().filter(pk=int(supplier_pk)).first()
@@ -979,9 +1050,23 @@ def record_supplier_payment(supplier_pk, payload):
         raise ValueError("Payment amount must be greater than zero.")
 
     voucher_no = data.get("voucherNo") or data.get("voucher_no") or make_code("SUPP")
-    payment_date = data.get("paymentDate") or data.get("payment_date") or _today_str()
+    payment_date = data.get("paymentDate") or data.get("payment_date") or data.get("date") or _today_str()
     payment_mode = data.get("paymentMode") or data.get("payment_mode") or "Bank Transfer"
+    is_cash = "cash" in str(payment_mode).lower()
+    partner_id, partner_name = _resolve_partner_name(data.get("partnerId") or data.get("paidByPartner"))
+    bank_account = "" if is_cash else str(data.get("bankAccount") or "").strip()
 
+    purchase_id = str(data.get("purchaseId") or data.get("purchase_id") or "")
+    purchase = PurchaseReceipt.objects.active().select_for_update().filter(
+        pk=int(purchase_id), supplier=supplier).first() if purchase_id.isdigit() else None
+
+    pay_extra = {
+        "purchaseId": str(purchase.pk) if purchase else purchase_id,
+        "receiptNumber": purchase.receipt_number if purchase else "",
+        "paidByPartner": partner_id,
+        "paidByName": partner_name,
+        "bankAccount": bank_account,
+    }
     payment = SupplierPayment.objects.create(
         voucher_no=voucher_no,
         supplier=supplier,
@@ -989,34 +1074,58 @@ def record_supplier_payment(supplier_pk, payload):
         amount=amount,
         payment_date=payment_date,
         payment_mode=payment_mode,
-        reference_number=data.get("referenceNumber") or data.get("reference_number") or "",
+        reference_number=data.get("reference") or data.get("referenceNumber") or data.get("reference_number") or "",
         notes=data.get("notes") or "",
+        extra=pay_extra,
     )
 
     supplier.balance_due = max(Decimal("0.00"), supplier.balance_due - amount)
     supplier.save(update_fields=["balance_due", "updated_at"])
 
     # Paid against one purchase bill: that bill's due goes down too.
-    purchase_id = str(data.get("purchaseId") or data.get("purchase_id") or "")
-    purchase = PurchaseReceipt.objects.active().select_for_update().filter(
-        pk=int(purchase_id), supplier=supplier).first() if purchase_id.isdigit() else None
     if purchase is not None:
         purchase.paid_amount = _to_dec(purchase.paid_amount) + amount
         purchase.save(update_fields=["paid_amount", "updated_at"])
 
+    if partner_id:
+        PartnerTransaction.objects.create(
+            partner_id=partner_id,
+            partner_name=partner_name,
+            tx_type="POCKET_EXPENSE",
+            amount=amount,
+            tx_date=payment_date,
+            status="HELD",
+            description=(
+                f"Supplier payment {voucher_no} to {supplier.name}"
+                + (f" ({purchase.receipt_number})" if purchase else "")
+            )[:300],
+            extra={
+                "supplierPaymentId": str(payment.pk),
+                "purchaseId": str(purchase.pk) if purchase else purchase_id,
+                "supplierName": supplier.name,
+                "paymentMode": payment_mode,
+                "bankAccount": bank_account,
+            },
+        )
+
     party = party_for_supplier(supplier)
+    is_dia = str(supplier.supplier_type or "").upper() == "DIAMOND"
+    desc = f"Supplier payment {voucher_no} to {supplier.name}"
+    if partner_name:
+        desc += f" (Paid by {partner_name})"
     PartyLedgerEntry.objects.create(
         voucher_no=voucher_no,
         party=party,
         party_name=party.name if party else supplier.name,
-        party_type=party.party_type if party else "BULLION_SUPPLIER",
+        party_type=party.party_type if party else ("DIAMOND_SUPPLIER" if is_dia else "BULLION_SUPPLIER"),
         entry_date=payment_date,
         category="SUPPLIER_PAYMENT",
         transaction_type="DEBIT",
         amount=amount,
         payment_mode=payment_mode,
-        description=f"Supplier payment {voucher_no} to {supplier.name}",
+        description=desc[:300],
         notes=data.get("notes") or "",
+        extra=pay_extra,
     )
 
     return {

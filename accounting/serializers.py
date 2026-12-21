@@ -9,13 +9,39 @@ from core.services.partners_helper import DEFAULT_PARTNER_CONFIG
 
 class ExpenseSerializer(serializers.ModelSerializer):
     paymentMode = serializers.CharField(source="payment_mode", required=False, default="Cash")
-    paidTo = serializers.CharField(source="paid_to", required=False, default="Vendor")
+    paidTo = serializers.CharField(source="paid_to", required=False, allow_blank=True, default="Vendor")
     date = serializers.DateField(source="expense_date", required=False, default=date.today)
     createdAt = serializers.DateTimeField(source="created_at", read_only=True)
 
     class Meta:
         model = Expense
         fields = ["id", "title", "category", "amount", "paymentMode", "paidTo", "date", "notes", "createdAt"]
+
+    def to_internal_value(self, data):
+        raw = dict(data.items()) if hasattr(data, "items") else dict(data)
+        raw.pop("id", None)
+        known = set(self.Meta.fields) - {"id", "createdAt"}
+        extra = {k: v for k, v in raw.items() if k not in known}
+        validated = super().to_internal_value({k: v for k, v in raw.items() if k in known})
+        # Normalize partner / bank metadata cleanly
+        if "partnerId" in raw or "paidByPartner" in raw or "bankAccount" in raw or "paymentMode" in raw:
+            from orders.utils import _resolve_partner_name
+
+            current_extra = dict(getattr(self.instance, "extra", None) or {})
+            mode_val = validated.get("payment_mode") or getattr(self.instance, "payment_mode", "Cash") or "Cash"
+            is_cash = "cash" in str(mode_val).lower()
+            raw_partner = next((v for v in (raw.get("partnerId"), raw.get("paidByPartner")) if v is not None), current_extra.get("paidByPartner", ""))
+            partner_id, partner_name = _resolve_partner_name(raw_partner)
+            bank_val = "" if is_cash else str(
+                next((v for v in (raw.get("bankAccount"),) if v is not None), current_extra.get("bankAccount", "")) or ""
+            ).strip()
+            extra["paidByPartner"] = partner_id
+            extra["paidByName"] = partner_name
+            extra["partnerId"] = partner_id
+            extra["bankAccount"] = bank_val
+        if extra:
+            validated["extra"] = extra
+        return validated
 
     def validate_title(self, value):
         value = value.strip()
@@ -34,12 +60,21 @@ class ExpenseSerializer(serializers.ModelSerializer):
             raise serializers.ValidationError("Amount must be greater than zero.")
         return value
 
+    def update(self, instance, validated_data):
+        validated_data["extra"] = {**(instance.extra or {}), **(validated_data.pop("extra", {}) or {})}
+        return super().update(instance, validated_data)
+
     def to_representation(self, instance):
         data = super().to_representation(instance)
+        extra = dict(instance.extra or {})
         data["id"] = str(instance.pk)
         data["amount"] = float(instance.amount)
         data["date"] = instance.expense_date.isoformat()
-        return data
+        data["partnerId"] = extra.get("paidByPartner") or extra.get("partnerId") or ""
+        data["paidByPartner"] = data["partnerId"]
+        data["paidByName"] = extra.get("paidByName") or ""
+        data["bankAccount"] = "" if "cash" in str(data.get("paymentMode") or "").lower() else (extra.get("bankAccount") or "")
+        return {**extra, **data}
 
 
 class BusinessLoanSerializer(serializers.ModelSerializer):
@@ -252,6 +287,8 @@ class RozmelEntrySerializer(serializers.Serializer):
         if entry_type not in {"AAVAK", "JAVAK"}:
             raise serializers.ValidationError({"entryType": "Entry type must be AAVAK or JAVAK."})
         is_credit = entry_type == "AAVAK"
+        pay_mode = raw.get("paymentMode") or "Cash"
+        bank_acc = "" if "cash" in str(pay_mode).lower() else str(raw.get("bankAccount") or "").strip()
         return {
             "voucher_no": raw.get("voucherNo") or make_code("ROZ"),
             "entry_date": raw.get("date") or date.today().isoformat(),
@@ -260,9 +297,10 @@ class RozmelEntrySerializer(serializers.Serializer):
             "category": "ROZMEL_AAVAK" if is_credit else "ROZMEL_JAVAK",
             "transaction_type": "CREDIT" if is_credit else "DEBIT",
             "amount": Decimal(str(amount)),
-            "payment_mode": raw.get("paymentMode") or "Cash",
+            "payment_mode": pay_mode,
             "description": raw.get("description") or "Rozmel entry",
             "notes": raw.get("notes") or "",
+            "extra": {"bankAccount": bank_acc} if bank_acc else {},
         }
 
 

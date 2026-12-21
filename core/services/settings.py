@@ -27,6 +27,7 @@ CREATABLE_LISTS = {
     ("diamond", "sieves"),
     ("diamond", "mmSizes"),
     ("operations", "paymentModes"),
+    ("operations", "bankAccounts"),
     ("operations", "expenseCategories"),
     ("operations", "courierPartners"),
     ("operations", "rozmelInwardCategories"),
@@ -187,6 +188,7 @@ DEFAULT_DYNAMIC_BRANCHES = {
     },
     "operations": {
         "paymentModes": ["Cash", "Bank Transfer", "GPay / UPI", "Cheque", "Card"],
+        "bankAccounts": ["Primary Current Account"],
         "expenseCategories": [
             {"id": "Rent", "label": "Showroom / Office Rent", "icon": "Building2"},
             {"id": "Packaging", "label": "Packaging & Velvet Boxes", "icon": "Package"},

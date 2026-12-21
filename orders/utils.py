@@ -70,7 +70,7 @@ def find_manufacturing_order(lookup):
 def save_manufacturing_order(data, instance=None):
     row = dict(data)
     explicit_no = str(row.get("orderNumber") or row.get("orderRef") or "").strip()
-    order_number = explicit_no or (instance.order_number if instance else make_code("KS-ORD"))
+    order_number = explicit_no or (instance.order_number if instance else make_code("ORD"))
     if explicit_no and instance is None:
         from core.services.sequences import note_used_code
         note_used_code(explicit_no)
@@ -171,32 +171,113 @@ def advance_amount(order):
     return max(0.0, round(_num(order.paid_amount) - later, 2))
 
 
+def _resolve_partner_name(partner_id):
+    pid = str(partner_id or "").strip()
+    if not pid or pid.upper() == "OFFICE":
+        return "", ""
+    try:
+        from accounting.services.partners import get_partner_config_dict
+        cfg = get_partner_config_dict()
+        for val in cfg.values():
+            if isinstance(val, dict) and str(val.get("id") or "") == pid:
+                return pid, str(val.get("name") or pid)
+    except Exception:
+        pass
+    return pid, pid
+
+
 def sync_order_advance(order):
-    """Keep one cashbook receipt (ORDER_ADVANCE, CREDIT) for the order's
-    booking advance, so the Daily Cashbook shows it as an inflow on the order date.
-    Editing the advance updates that receipt; removing it (or deleting the order) removes it."""
+    """Keep one cashbook/khata receipt (ORDER_ADVANCE, CREDIT) for the order's
+    booking advance, and sync any partner collection when received into a partner account."""
+    from accounting.models import PartnerTransaction
     from karigar.models import PartyLedgerEntry
 
     meta = order.metadata or {}
     fin = meta.get("financials") if isinstance(meta.get("financials"), dict) else {}
     amount = advance_amount(order) if order.is_active and order.status != "CANCELLED" else 0.0
     rows = list(PartyLedgerEntry.objects.active().filter(order_id=str(order.pk), category=ADVANCE_CATEGORY))
+    partner_txs = list(PartnerTransaction.objects.active().filter(extra__orderAdvanceId=str(order.pk)))
+
     if amount <= 0:
         for row in rows:
             row.is_active = False
             row.save(update_fields=["is_active", "updated_at"])
+        for ptx in partner_txs:
+            ptx.is_active = False
+            ptx.save(update_fields=["is_active", "updated_at"])
         return None
-    # The edit form sends no payment mode: keep the one the advance was taken in.
+
     mode = str(fin.get("advancePaymentMode") or meta.get("paymentMode") or meta.get("advancePaymentMode")
                or (rows[0].payment_mode if rows else "") or "Cash")
+    is_cash = "cash" in mode.lower()
+    raw_partner = next(
+        (v for v in (fin.get("advancePartnerId"), fin.get("partnerId"), meta.get("advancePartnerId"), meta.get("partnerId")) if v is not None),
+        None,
+    )
+    if raw_partner is None and rows:
+        raw_partner = (rows[0].extra or {}).get("receivedByPartner") or ""
+    partner_id, partner_name = _resolve_partner_name(raw_partner)
+
+    raw_bank = "" if is_cash else next(
+        (v for v in (fin.get("advanceBankAccount"), fin.get("bankAccount"), meta.get("advanceBankAccount"), meta.get("bankAccount")) if v is not None),
+        (rows[0].extra or {}).get("bankAccount") if rows else "",
+    )
+    bank_account = str(raw_bank or "").strip()
+    entry_date = str(order.order_date or date.today().isoformat())[:10]
+
+    # Sync PartnerTransaction when received by a partner instead of Office/Shop
+    if partner_id:
+        for extra_ptx in partner_txs[1:]:
+            extra_ptx.is_active = False
+            extra_ptx.save(update_fields=["is_active", "updated_at"])
+        ptx = partner_txs[0] if partner_txs else None
+        ptx_extra = {
+            "orderAdvanceId": str(order.pk),
+            "orderNumber": order.order_number,
+            "paymentMode": mode,
+            "bankAccount": bank_account,
+            "clientName": order.customer_name or "Customer",
+        }
+        ptx_desc = f"Advance for Order #{order.order_number} ({order.customer_name or 'Customer'})"
+        if ptx is None:
+            PartnerTransaction.objects.create(
+                partner_id=partner_id,
+                partner_name=partner_name,
+                tx_type="PERSONAL_COLLECTION",
+                amount=Decimal(str(amount)),
+                tx_date=entry_date,
+                status="HELD",
+                description=ptx_desc,
+                extra=ptx_extra,
+            )
+        else:
+            ptx.partner_id = partner_id
+            ptx.partner_name = partner_name
+            ptx.amount = Decimal(str(amount))
+            ptx.tx_date = entry_date
+            ptx.description = ptx_desc
+            ptx.extra = {**(ptx.extra or {}), **ptx_extra}
+            ptx.save()
+    else:
+        for ptx in partner_txs:
+            ptx.is_active = False
+            ptx.save(update_fields=["is_active", "updated_at"])
+
+    bank_suffix = f" ({bank_account})" if bank_account else ""
+    dest_suffix = f" [via {partner_name}{bank_suffix}]" if partner_name else (f" [{bank_account}]" if bank_account else "")
     values = {
-        "entry_date": str(order.order_date or date.today().isoformat())[:10],
+        "entry_date": entry_date,
         "transaction_type": "CREDIT",
         "amount": Decimal(str(amount)),
         "party_name": order.customer_name or "Customer",
         "party_type": "CUSTOMER",
-        "description": f"Advance received for order {order.order_number}",
+        "description": f"Advance received for order {order.order_number}{dest_suffix}",
         "payment_mode": mode,
+        "extra": {
+            "bankAccount": bank_account,
+            "receivedByPartner": partner_id,
+            "receivedByName": partner_name or "Office / Shop",
+        },
     }
     row = rows[0] if rows else None
     for extra in rows[1:]:
@@ -304,6 +385,7 @@ def build_invoice_items_from_order(instance, taxable_total=0.0):
             it.get("tunch")
             or it.get("purityPercentage")
             or factory_data.get("returnedPurityPercentage")
+            or specs.get("purityPercentage")
         )
         net_wt = _num(it.get("netWeightGrams") or factory_data.get("returnedGoldWeight") or specs.get("netWeightGrams"))
         gross_wt = _num(it.get("grossWeightGrams") or factory_data.get("returnedGrossWeight") or specs.get("grossWeightGrams"))
@@ -344,14 +426,14 @@ def build_invoice_items_from_order(instance, taxable_total=0.0):
         if dia_pcs == 0 and dia_cts > 0:
             dia_pcs = 1
         dia_amt = _num(it.get("diamondValue")) or sum(_num(d.get("amount")) for d in dia_breakdown)
-        dia_rate = _num(it.get("diamondRatePerCarat")) or (round(dia_amt / dia_cts, 2) if dia_cts > 0 and dia_amt > 0 else _num(pricing_defaults.get("invoiceMeleeDiamondPerCarat")))
+        dia_rate = _num(it.get("diamondRatePerCarat") or specs.get("diamondRatePerCarat")) or (round(dia_amt / dia_cts, 2) if dia_cts > 0 and dia_amt > 0 else _num(pricing_defaults.get("invoiceMeleeDiamondPerCarat")))
         if dia_amt <= 0 and dia_cts > 0 and dia_rate > 0:
             dia_amt = round(dia_cts * dia_rate, 2)
         elif dia_cts > 0 and dia_amt > 0:
             dia_rate = round(dia_amt / dia_cts, 2)
 
         making_amt = _num(it.get("makingCharges")) or (_num(factory_data.get("goldMakingCharges")) + _num(factory_data.get("diamondSettingCharges")))
-        making_rate = _num(it.get("makingRatePerGram")) or _num(pricing_defaults.get("invoiceMakingRatePerGram"))
+        making_rate = _num(it.get("makingRatePerGram") or it.get("labourRatePerGram") or specs.get("labourRatePerGram")) or _num(pricing_defaults.get("invoiceMakingRatePerGram"))
         if making_amt <= 0 and net_wt > 0 and making_rate > 0:
             making_amt = round(net_wt * making_rate, 2)
         elif making_amt > 0 and net_wt > 0:
