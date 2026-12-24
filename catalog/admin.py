@@ -23,8 +23,8 @@ class ProductAdmin(admin.ModelAdmin):
 
 @admin.register(ProductMedia)
 class ProductMediaAdmin(admin.ModelAdmin):
-    list_display = ('product', 'kind', 'alt_text', 'sort_order')
-    list_filter = ('kind',)
+    list_display = ('product', 'kind', 'metal', 'alt_text', 'sort_order')
+    list_filter = ('kind', 'metal')
     list_editable = ('sort_order',)
     search_fields = ('product__name', 'alt_text')
     ordering = ('product', 'sort_order')

@@ -53,7 +53,32 @@ router = DefaultRouter()
 register_model(router, 'categories', Category)
 register_model(router, 'collections', Collection)
 register_model(router, 'products', Product)
-register_model(router, 'product-images', ProductMedia)
+
+
+class ProductMediaAdminSerializer(serializers.ModelSerializer):
+    """A gallery photo or video, optionally for one metal colour only."""
+
+    class Meta:
+        model = ProductMedia
+        fields = '__all__'
+        read_only_fields = ('id', 'created_at', 'updated_at')
+
+    def validate(self, attrs):
+        image = attrs.get('image', getattr(self.instance, 'image', None))
+        video = attrs.get('video', getattr(self.instance, 'video', None))
+        if not image and not video:
+            raise serializers.ValidationError({'image': 'Upload a photo or a video.'})
+        if video:
+            attrs['kind'] = ProductMedia.Kind.VIDEO
+        return attrs
+
+
+class ProductMediaAdminViewSet(AdminModelViewSet):
+    queryset = ProductMedia.objects.all()
+    serializer_class = ProductMediaAdminSerializer
+
+
+router.register('product-images', ProductMediaAdminViewSet, basename='product-images')
 
 
 class VariantAdminSerializer(serializers.ModelSerializer):
@@ -376,7 +401,7 @@ class AdminOrdersViewSet(viewsets.ReadOnlyModelViewSet):
             price, _, _ = compute_variant_price(variant)
             subtotal += Decimal(str(price)) * quantity
             product = variant.product
-            gallery_image = product.gallery.first()
+            gallery_image = product.gallery.exclude(image='').first()
             image = gallery_image.image.url if gallery_image else (product.images[0] if isinstance(product.images, list) and product.images else None)
             if image and not image.startswith(('http://', 'https://')):
                 image = request.build_absolute_uri(image)

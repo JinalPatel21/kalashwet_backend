@@ -9,7 +9,7 @@ from rest_framework.response import Response
 from rest_framework.views import APIView
 from catalog.models import Variant
 from core.services.sequences import next_order_number
-from pricing.services import compute_variant_price, evaluate_coupon, get_shipping_fee
+from pricing.services import DIAMOND_TYPES, compute_variant_price, evaluate_coupon, get_shipping_fee, product_diamond_type
 from .models import Order
 from .notifications import send_order_email
 from .serializer import OrderSerializer
@@ -57,11 +57,26 @@ class OrderListCreateView(APIView):
             if not variant.in_stock:
                 return Response({'detail': f'Variant {variant.sku} is out of stock.'}, status=status.HTTP_400_BAD_REQUEST)
 
-            price, _, _ = compute_variant_price(variant)
+            # Diamond type picked on the product page (CZ, moissanite, lab-grown,
+            # natural); only for pieces set with diamonds.
+            diamond = str(item.get('diamond') or '').strip() or None
+            default_diamond = product_diamond_type(variant.product)
+            if diamond and (not default_diamond or diamond not in dict(DIAMOND_TYPES)):
+                return Response({'items': [f'Diamond type "{diamond}" is not available for {variant.product.name}.']},
+                                status=status.HTTP_400_BAD_REQUEST)
+            line_diamond = diamond or default_diamond
+            price, _, _ = compute_variant_price(variant, line_diamond)
             subtotal += price * quantity
 
+            # Gold can be ordered in yellow, rose or white at the same price
+            # (price follows purity), so keep the customer's chosen colour.
+            gold_colours = {'gold', 'rose_gold', 'white_gold'}
+            chosen_metal = str(item.get('metal') or '').strip()
+            line_metal = chosen_metal if chosen_metal in gold_colours and variant.metal in gold_colours else variant.metal
+
             product = variant.product
-            gallery_image = product.gallery.first()
+            gallery = product.gallery.exclude(image='')
+            gallery_image = gallery.filter(metal=line_metal).first() or gallery.filter(metal='').first() or gallery.first()
             images = product.images if isinstance(product.images, list) and product.images else []
             order_image = gallery_image.image.url if gallery_image else (images[0] if images else None)
             if order_image and not order_image.startswith(('http://', 'https://')):
@@ -73,9 +88,11 @@ class OrderListCreateView(APIView):
                 'category': product.category.slug,
                 'name': product.name,
                 'image': order_image,
-                'metal': variant.metal,
+                'metal': line_metal,
                 'purity': variant.purity,
                 'size': variant.size,
+                'diamond': line_diamond,
+                'diamond_label': dict(DIAMOND_TYPES).get(line_diamond, '') if line_diamond else '',
                 'unit_price': price,
                 'quantity': quantity,
             })
@@ -163,6 +180,10 @@ class CartQuoteView(APIView):
 
     def post(self, request):
         raw_ids = request.data.get('variant_ids') if isinstance(request.data, dict) else None
+        # Newer carts send lines with the chosen diamond type as well.
+        raw_lines = request.data.get('lines') if isinstance(request.data, dict) else None
+        if isinstance(raw_lines, list) and len(raw_lines) <= self.MAX_ITEMS:
+            return Response({'items': self._quote_lines(raw_lines)})
         if not isinstance(raw_ids, list) or len(raw_ids) > self.MAX_ITEMS:
             return Response({'variant_ids': [f'Send a list of up to {self.MAX_ITEMS} variant ids.']},
                             status=status.HTTP_400_BAD_REQUEST)
@@ -182,6 +203,30 @@ class CartQuoteView(APIView):
             for v in raw_ids
         ]
         return Response({'items': items})
+
+    def _quote_lines(self, raw_lines):
+        lines = [line for line in raw_lines if isinstance(line, dict)]
+        ids = {str(line.get('variant_id', '')).strip() for line in lines}
+        variants = {str(v.pk): v for v in Variant.objects.select_related('product').filter(pk__in=[i for i in ids if i.isdigit()])}
+        items = []
+        for line in lines:
+            variant_id = str(line.get('variant_id', '')).strip()
+            diamond = str(line.get('diamond') or '').strip() or None
+            variant = variants.get(variant_id)
+            if not variant:
+                items.append({'variant_id': variant_id, 'diamond': diamond, 'unit_price': None, 'in_stock': False, 'available': False})
+                continue
+            default_diamond = product_diamond_type(variant.product)
+            ok = not diamond or (default_diamond and diamond in dict(DIAMOND_TYPES))
+            price = compute_variant_price(variant, diamond if ok else None)[0]
+            items.append({
+                'variant_id': variant_id,
+                'diamond': diamond,
+                'unit_price': price if ok else None,
+                'in_stock': bool(variant.in_stock),
+                'available': bool(variant.product.is_active) and bool(ok),
+            })
+        return items
 
 
 class OrderDetailView(generics.RetrieveAPIView):

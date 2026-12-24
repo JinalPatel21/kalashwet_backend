@@ -169,6 +169,10 @@ def update_manual_rates(body):
         value = number(body.get(api_key))
         if value is not None:
             setattr(record, field_name, Decimal(str(value)))
+    cz = number(body.get("czPerCarat"))
+    if cz is not None and cz >= 0:
+        # CZ has no column of its own; the website reads it from here.
+        record.extra_rates = {**(record.extra_rates or {}), "czPerCarat": cz}
     if isinstance(body.get("silverRates"), dict):
         # Silver purity rates typed by hand; an empty / 0 value goes back to "fine rate x purity".
         extra = dict(record.extra_rates or {})

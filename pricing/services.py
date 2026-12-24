@@ -1,3 +1,4 @@
+import re
 from contextlib import contextmanager
 from contextvars import ContextVar
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
@@ -73,8 +74,73 @@ def evaluate_coupon(code: str, subtotal) -> tuple[object, int]:
     return coupon, int(discount)
 
 
-def compute_variant_price(variant):
-    """Computes exact rupee price and transparent breakup for a jewellery variant."""
+# Diamond types a customer can pick on a piece set with diamonds. The rate per
+# carat comes from the ERP rates (CZ is kept in extra_rates['czPerCarat']).
+DIAMOND_TYPES = [
+    ('cz', 'CZ'),
+    ('moissanite', 'Moissanite'),
+    ('lab_grown', 'Lab-grown Diamond'),
+    ('natural', 'Natural Diamond'),
+]
+DIAMOND_TYPE_KEYS = {key for key, _ in DIAMOND_TYPES}
+DEFAULT_CZ_RATE = Decimal('100')
+
+
+def stone_diamond_type(stone_type):
+    """Which diamond type a stone is, or None for a colour stone (ruby, emerald...)."""
+    text = (stone_type or '').lower()
+    if 'moissanite' in text:
+        return 'moissanite'
+    if 'zirconia' in text or re.search(r'\bcz\b', text):
+        return 'cz'
+    if 'lab' in text or 'cvd' in text or 'hpht' in text:
+        return 'lab_grown'
+    if 'diamond' in text:
+        return 'natural'
+    return None
+
+
+def product_diamond_type(product):
+    """The type the product's diamonds are recorded as, or None when it has no diamonds."""
+    for stone in product.stones.all():
+        kind = stone_diamond_type(stone.stone_type)
+        if kind and Decimal(str(stone.carat or 0)) > 0:
+            return kind
+    return None
+
+
+def diamond_rates():
+    """Rupees per carat for each diamond type, from the ERP rates."""
+    memo = _rate_memo.get()
+    if memo is not None and '__diamond__' in memo:
+        return memo['__diamond__']
+    from core.models import LiveMetalRate
+
+    record = LiveMetalRate.objects.filter(key='default').first()
+    extra = (record.extra_rates or {}) if record else {}
+    try:
+        cz = Decimal(str(extra.get('czPerCarat', DEFAULT_CZ_RATE)))
+    except (InvalidOperation, TypeError, ValueError):
+        cz = DEFAULT_CZ_RATE
+    rates = {
+        'cz': cz,
+        'moissanite': Decimal(str(record.moissanite_per_carat)) if record else Decimal('0'),
+        'lab_grown': Decimal(str(record.lab_grown_per_carat)) if record else Decimal('15000'),
+        'natural': Decimal(str(record.natural_diamond_per_carat)) if record else Decimal('72000'),
+    }
+    if memo is not None:  # inside a request: keep for the rest of it
+        memo['__diamond__'] = rates
+    return rates
+
+
+def compute_variant_price(variant, diamond=None):
+    """Computes exact rupee price and transparent breakup for a jewellery variant.
+
+    diamond: 'cz' / 'moissanite' / 'lab_grown' / 'natural' re-prices the
+    product's diamonds at that type's rate per carat (colour stones keep their
+    price). None, or the type the diamonds are recorded as, uses the saved
+    stone prices.
+    """
     rate = get_metal_rate(variant.purity)
     net_weight = Decimal(str(variant.net_weight))
     metal_value = (rate * net_weight).quantize(Decimal('1'), rounding=ROUND_HALF_UP)
@@ -85,8 +151,16 @@ def compute_variant_price(variant):
     # Stone value
     stone_val = Decimal('0')
     if hasattr(variant, 'product') and hasattr(variant.product, 'stones'):
-        for s in variant.product.stones.all():
-            stone_val += Decimal(str(s.price))
+        stones = list(variant.product.stones.all())
+        if diamond in DIAMOND_TYPE_KEYS and diamond != product_diamond_type(variant.product):
+            rate_per_ct = diamond_rates()[diamond]
+        else:
+            rate_per_ct = None
+        for s in stones:
+            if rate_per_ct is not None and stone_diamond_type(s.stone_type):
+                stone_val += (Decimal(str(s.carat or 0)) * rate_per_ct).quantize(Decimal('1'), rounding=ROUND_HALF_UP)
+            else:
+                stone_val += Decimal(str(s.price))
 
     discount = Decimal(str(getattr(variant, 'discount', 0)))
 

@@ -198,6 +198,11 @@ class ProductListView(generics.ListAPIView):
         metal = params.get('metal')
         if metal:
             metals = [m.strip() for m in metal.split(',') if m.strip()]
+            # Any gold variant can be made in yellow, rose or white gold (same price),
+            # so asking for one gold colour matches every gold piece.
+            gold_colours = {'gold', 'rose_gold', 'white_gold'}
+            if gold_colours & set(metals):
+                metals = sorted(set(metals) | gold_colours)
             qs = qs.filter(variants__metal__in=metals).distinct()
 
         # Purity filter (matches any variant)
@@ -207,9 +212,27 @@ class ProductListView(generics.ListAPIView):
             qs = qs.filter(variants__purity__in=purities).distinct()
 
         # Search filter
-        search = params.get('search')
+        # Diamond shape (from the home page "diamond cuts" strip): products with a stone of that shape.
+        shape = params.get('shape')
+        if shape:
+            from django.db.models import Q
+
+            # Common spellings of the same cut; "Round" also finds "Round Brilliant".
+            aliases = {'accsher': 'asscher', 'ascher': 'asscher', 'emerland': 'emerald', 'trilliant': 'trillion'}
+            shape_q = Q()
+            for value in [s.strip().lower() for s in shape.split(',') if s.strip()]:
+                for name in {value, aliases.get(value, value)}:
+                    shape_q |= Q(stones__shape__icontains=name)
+            qs = qs.filter(shape_q).distinct()
+
+        search = (params.get('search') or '').strip()
         if search:
-            qs = qs.filter(name__icontains=search)
+            from django.db.models import Q
+
+            qs = qs.filter(
+                Q(name__icontains=search) | Q(description__icontains=search)
+                | Q(category__name__icontains=search) | Q(collection__name__icontains=search)
+            ).distinct()
 
         # Variant prices are computed dynamically from current metal rates,
         # so filter the matching products by their displayed cheapest price.

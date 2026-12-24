@@ -24,7 +24,7 @@ def _email_context(order, intro):
         item['quantity'] = quantity
         item['line_total_display'] = _rupees(unit_price * quantity)
         item['image'] = item.get('image') or ''
-        description = [item.get('purity'), item.get('metal'), f"Size {item['size']}" if item.get('size') else None]
+        description = [item.get('purity'), item.get('metal'), item.get('diamond_label'), f"Size {item['size']}" if item.get('size') else None]
         item['variant_description'] = ' · '.join(str(part) for part in description if part) or 'Kalashwet design'
         items.append(item)
 

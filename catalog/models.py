@@ -113,10 +113,23 @@ class ProductMedia(TimeStampedModel):
         LIFESTYLE = 'lifestyle', 'Lifestyle image'
         DIMENSIONS = 'dimensions', 'Dimensions image'
         PACKAGING = 'packaging', 'Packaging image'
+        VIDEO = 'video', 'Video'
+
+    METAL_CHOICES = [
+        ('gold', 'Yellow Gold'),
+        ('white_gold', 'White Gold'),
+        ('rose_gold', 'Rose Gold'),
+        ('platinum', 'Platinum'),
+        ('silver', 'Silver'),
+    ]
 
     product = models.ForeignKey(Product, on_delete=models.CASCADE, related_name='gallery')
-    image = models.ImageField(upload_to=product_gallery_upload_to, max_length=255)
+    # A photo, or a video (with an optional photo as its cover).
+    image = models.ImageField(upload_to=product_gallery_upload_to, max_length=255, blank=True)
+    video = models.FileField(upload_to='products/videos/', max_length=255, blank=True)
     kind = models.CharField(max_length=20, choices=Kind.choices, default=Kind.PRODUCT)
+    # Shown only when the customer picks this metal colour; blank = every colour.
+    metal = models.CharField(max_length=30, choices=METAL_CHOICES, blank=True, default='')
     alt_text = models.CharField(max_length=160, blank=True, default='')
     sort_order = models.PositiveIntegerField(default=0)
 
@@ -127,6 +140,14 @@ class ProductMedia(TimeStampedModel):
 
     def __str__(self):
         return f'{self.product.name} - {self.get_kind_display()}'
+
+    def clean(self):
+        from django.core.exceptions import ValidationError
+
+        if not self.image and not self.video:
+            raise ValidationError('Upload a photo or a video.')
+        if self.video and self.kind != self.Kind.VIDEO:
+            self.kind = self.Kind.VIDEO
 
 
 class FeaturedProduct(TimeStampedModel):
@@ -289,6 +310,8 @@ class Variant(TimeStampedModel):
         P22K = '22K', '22K'
         P18K = '18K', '18K'
         P14K = '14K', '14K'
+        P10K = '10K', '10K'
+        P9K = '9K', '9K'
         PT950 = 'PT950', 'PT950'
         S925 = 'S925', 'S925'
 
