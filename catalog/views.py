@@ -7,7 +7,7 @@ from rest_framework.permissions import AllowAny
 from rest_framework.response import Response
 from rest_framework.views import APIView
 from pricing.services import compute_variant_price
-from .models import BrandDifference, Category, Collection, DiamondCut, FeaturedProduct, FounderProfile, GiftGuide, HomeBanner, InstagramPost, InstagramProfile, JewelleryVideo, LatestInsight, NavigationFeature, Product, StoreFAQ
+from .models import BrandDifference, Category, Collection, DiamondCut, FeaturedProduct, FounderProfile, GiftGuide, HomeBanner, InstagramPost, InstagramProfile, JewelleryVideo, LatestInsight, NavigationFeature, Product, Stone, StoreFAQ, Variant
 from .serializer import (
     CategorySerializer, CollectionSerializer,
     ProductSummarySerializer, ProductDetailSerializer
@@ -156,13 +156,13 @@ class CollectionListView(generics.ListAPIView):
     pagination_class = None
 
 
-def _display_price(product):
-    """The price a listing shows: the cheapest in-stock variant (any variant if none are in stock)."""
+def _display_price(product, params=None):
+    """The price a listing shows (same variants as the shop card: filtered metal / purity, else gold)."""
+    from .serializer import listing_variants
+
     cached = getattr(product, '_display_price', None)
     if cached is None:
-        variants = list(product.variants.all())
-        available = [variant for variant in variants if variant.in_stock] or variants
-        cached = min((compute_variant_price(variant)[0] for variant in available), default=0)
+        cached = min((compute_variant_price(variant)[0] for variant in listing_variants(product, params)), default=0)
         product._display_price = cached
     return cached
 
@@ -171,6 +171,44 @@ class ProductListView(generics.ListAPIView):
     permission_classes = [AllowAny]
     serializer_class = ProductSummarySerializer
     pagination_class = CatalogPagination
+
+    def list(self, request, *args, **kwargs):
+        response = super().list(request, *args, **kwargs)
+        if isinstance(response.data, dict):
+            response.data['available'] = self._available_filters(request.query_params)
+        return response
+
+    @staticmethod
+    def _available_filters(params):
+        """Filter options that have at least one design in this category / collection / search,
+        so the shop sidebar never offers a choice that shows nothing."""
+        base = Product.objects.filter(is_active=True)
+        if params.get('category'):
+            base = base.filter(category__slug=params['category'])
+        if params.get('collection'):
+            base = base.filter(collection__slug=params['collection'])
+        ids = base.values('id')
+        gold = {'gold', 'rose_gold', 'white_gold'}
+        # How many designs have each option (shown next to it in the sidebar).
+        metal_products = {}
+        for product_id, metal in Variant.objects.filter(product_id__in=ids).values_list('product_id', 'metal').distinct():
+            for key in (gold if metal in gold else {metal}):  # every gold piece is made in all three colours
+                metal_products.setdefault(key, set()).add(product_id)
+        purity_products = {}
+        for product_id, purity in Variant.objects.filter(product_id__in=ids).values_list('product_id', 'purity').distinct():
+            purity_products.setdefault(purity, set()).add(product_id)
+        gender_products = {}
+        for product_id, gender in base.values_list('id', 'gender'):
+            for key in ({'women', 'men', 'unisex'} if gender == 'unisex' else {gender}):
+                gender_products.setdefault(key, set()).add(product_id)
+        shape_products = {}
+        for product_id, shape in Stone.objects.filter(product_id__in=ids).values_list('product_id', 'shape'):
+            for word in (shape or '').strip().lower().replace('-', ' ').split():
+                shape_products.setdefault(word, set()).add(product_id)
+        groups = {'metal': metal_products, 'purity': purity_products, 'gender': gender_products, 'shape': shape_products}
+        result = {key: sorted(k for k in values if k) for key, values in groups.items()}
+        result['counts'] = {key: {k: len(v) for k, v in values.items() if k} for key, values in groups.items()}
+        return result
 
     def get_queryset(self):
         qs = Product.objects.filter(is_active=True).prefetch_related('variants', 'category', 'stones', 'gallery')
@@ -229,10 +267,22 @@ class ProductListView(generics.ListAPIView):
         if search:
             from django.db.models import Q
 
-            qs = qs.filter(
-                Q(name__icontains=search) | Q(description__icontains=search)
-                | Q(category__name__icontains=search) | Q(collection__name__icontains=search)
-            ).distinct()
+            # Every word must match somewhere ("oval pendant", "rose gold rings", "LR-0001"):
+            # name, description, category, collection, diamond shape or a variant SKU.
+            # A plural is also tried as singular ("rings" finds "Ring").
+            for word in search.split()[:6]:
+                stems = {word, word[:-1]} if len(word) > 3 and word.lower().endswith('s') else {word}
+                word_q = Q()
+                for stem in stems:
+                    starts = r'\m' + re.escape(stem)  # from the start of a word: "ring" is not "earring"
+                    word_q |= (
+                        Q(name__iregex=starts) | Q(description__iregex=starts)
+                        | Q(category__name__iregex=starts) | Q(collection__name__iregex=starts)
+                        | Q(id__in=Stone.objects.filter(shape__icontains=stem).values('product_id'))
+                        | Q(id__in=Variant.objects.filter(sku__icontains=stem).values('product_id'))
+                    )
+                qs = qs.filter(word_q)
+            qs = qs.distinct()
 
         # Variant prices are computed dynamically from current metal rates,
         # so filter the matching products by their displayed cheapest price.
@@ -249,8 +299,8 @@ class ProductListView(generics.ListAPIView):
 
             matching_ids = [
                 product.pk for product in qs
-                if (min_price is None or _display_price(product) >= min_price)
-                and (max_price is None or _display_price(product) <= max_price)
+                if (min_price is None or _display_price(product, params) >= min_price)
+                and (max_price is None or _display_price(product, params) <= max_price)
             ]
             qs = qs.filter(pk__in=matching_ids)
 
@@ -258,7 +308,7 @@ class ProductListView(generics.ListAPIView):
         # price sort ranks products by the same displayed price in Python.
         ordering = params.get('ordering', '-created_at')
         if ordering in ('price', '-price'):
-            ranked = sorted(qs, key=_display_price, reverse=ordering == '-price')
+            ranked = sorted(qs, key=lambda product: _display_price(product, params), reverse=ordering == '-price')
             position = Case(*(When(pk=product.pk, then=index) for index, product in enumerate(ranked)),
                             output_field=IntegerField())
             return qs.order_by(position, 'pk') if ranked else qs.order_by('pk')
@@ -293,3 +343,118 @@ class ServiceabilityView(APIView):
             'estimated_days': 3 + (first_digit % 4),
             'cod_available': first_digit < 7,
         })
+
+
+class ProductReviewsView(APIView):
+    """GET  /v1/products/<slug>/reviews/  - visible reviews + star summary (+ your own review)
+    POST /v1/products/<slug>/reviews/  - write or update your review (logged-in customers)
+    DELETE /v1/products/<slug>/reviews/ - delete your review"""
+    throttle_scope = 'review'
+
+    def get_throttles(self):
+        # Reading reviews is not limited; writing is.
+        return super().get_throttles() if self.request.method != 'GET' else []
+
+    def get_permissions(self):
+        from rest_framework.permissions import IsAuthenticated
+        return [AllowAny()] if self.request.method == 'GET' else [IsAuthenticated()]
+
+    def _product(self, slug):
+        from django.shortcuts import get_object_or_404
+        return get_object_or_404(Product, slug=slug, is_active=True)
+
+    @staticmethod
+    def _author(user):
+        first = (user.first_name or (user.name or '').split(' ')[0] or 'Customer').strip()
+        last = (user.last_name or (' '.join((user.name or '').split(' ')[1:]))).strip()
+        return f'{first} {last[0]}.' if last else first
+
+    def _serialize(self, review, user=None):
+        return {
+            'id': review.id,
+            'rating': review.rating,
+            'title': review.title,
+            'body': review.body,
+            'author': self._author(review.user),
+            'verified_buyer': review.is_verified_buyer,
+            'created_at': review.created_at.isoformat(),
+            'updated_at': review.updated_at.isoformat(),
+            'is_mine': bool(user and user.is_authenticated and review.user_id == user.pk),
+            'is_hidden': not review.is_active,
+        }
+
+    def get(self, request, slug):
+        product = self._product(slug)
+        visible = list(product.reviews.filter(is_active=True).select_related('user')[:100])
+        counts = {str(star): 0 for star in range(1, 6)}
+        for row in product.reviews.filter(is_active=True).values_list('rating', flat=True):
+            counts[str(row)] = counts.get(str(row), 0) + 1
+        mine = None
+        if request.user and request.user.is_authenticated:
+            own = product.reviews.filter(user=request.user).select_related('user').first()
+            mine = self._serialize(own, request.user) if own else None
+        return Response({
+            'rating': float(product.rating or 0),
+            'count': product.review_count,
+            'stars': counts,
+            'results': [self._serialize(r, request.user) for r in visible],
+            'mine': mine,
+            'can_review': bool(request.user and request.user.is_authenticated and not request.user.is_staff),
+        })
+
+    def post(self, request, slug):
+        from catalog.models import Review
+        from orders.models import Order
+
+        if request.user.is_staff:
+            return Response({'detail': 'Staff accounts cannot write customer reviews.'}, status=status.HTTP_403_FORBIDDEN)
+        product = self._product(slug)
+        try:
+            rating = int(request.data.get('rating'))
+        except (TypeError, ValueError):
+            rating = 0
+        if rating < 1 or rating > 5:
+            return Response({'rating': ['Choose between 1 and 5 stars.']}, status=status.HTTP_400_BAD_REQUEST)
+        title = str(request.data.get('title') or '').strip()[:120]
+        body = str(request.data.get('body') or '').strip()
+        if len(body) > 2000:
+            return Response({'body': ['Please keep the review under 2000 characters.']}, status=status.HTTP_400_BAD_REQUEST)
+        bought = any(
+            str(item.get('product_slug')) == product.slug
+            for order in Order.objects.filter(user=request.user, status__in=['confirmed', 'shipped', 'delivered']).only('items')
+            for item in (order.items or [])
+        )
+        review = Review.objects.filter(product=product, user=request.user).first() or Review(product=product, user=request.user)
+        review.rating, review.title, review.body, review.is_verified_buyer = rating, title, body, bought
+        review.save()
+        return Response(self._serialize(review, request.user), status=status.HTTP_201_CREATED)
+
+    def delete(self, request, slug):
+        product = self._product(slug)
+        review = product.reviews.filter(user=request.user).first()
+        if review:
+            review.delete()
+        return Response(status=status.HTTP_204_NO_CONTENT)
+
+
+class NewsletterSubscribeView(APIView):
+    """POST /v1/newsletter/ {email} - footer "Email for new launches"."""
+    permission_classes = [AllowAny]
+    throttle_scope = 'newsletter'
+
+    def post(self, request):
+        from django.core.exceptions import ValidationError as DjangoValidationError
+        from django.core.validators import validate_email
+        from catalog.models import NewsletterSubscriber
+
+        email = str(request.data.get('email') or '').strip().lower()[:254]
+        try:
+            validate_email(email)
+        except DjangoValidationError:
+            return Response({'email': ['Enter a valid email address.']}, status=status.HTTP_400_BAD_REQUEST)
+        subscriber, _ = NewsletterSubscriber.objects.get_or_create(email=email)
+        if not subscriber.is_active:
+            subscriber.is_active = True
+            subscriber.save(update_fields=['is_active', 'updated_at'])
+        # Same answer whether or not the email was already on the list.
+        return Response({'detail': "Thank you! We'll email you about new launches."}, status=status.HTTP_201_CREATED)

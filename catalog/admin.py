@@ -156,3 +156,25 @@ class NavigationFeatureAdmin(admin.ModelAdmin):
     list_filter = ('is_active',)
     search_fields = ('title', 'eyebrow')
     fields = ('eyebrow', 'title', 'cta', 'link', 'image', 'is_active')
+
+
+from .models import Review  # noqa: E402
+
+
+@admin.register(Review)
+class ReviewAdmin(admin.ModelAdmin):
+    list_display = ('product', 'user', 'rating', 'is_verified_buyer', 'is_active', 'created_at')
+    list_filter = ('rating', 'is_verified_buyer', 'is_active')
+    search_fields = ('product__name', 'user__email', 'title', 'body')
+    list_editable = ('is_active',)
+    readonly_fields = ('product', 'user', 'rating', 'title', 'body', 'is_verified_buyer', 'created_at')
+
+
+from .models import NewsletterSubscriber  # noqa: E402
+
+
+@admin.register(NewsletterSubscriber)
+class NewsletterSubscriberAdmin(admin.ModelAdmin):
+    list_display = ('email', 'is_active', 'created_at')
+    list_filter = ('is_active',)
+    search_fields = ('email',)

@@ -230,6 +230,105 @@ class CustomerLoginView(APIView):
         })
 
 
+def _storefront_url(request):
+    """Website address for links in emails.
+
+    The browser's Origin is used only when it is one of the configured
+    CORS_ALLOWED_ORIGINS, so nobody can make the email point at another site.
+    """
+    from django.conf import settings
+
+    allowed = [o for o in getattr(settings, 'CORS_ALLOWED_ORIGINS', []) if o]
+    origin = (request.headers.get('Origin') or '').strip().rstrip('/')
+    if origin and origin in allowed:
+        return origin
+    return settings.STOREFRONT_URL or (allowed[0] if allowed else 'http://localhost:5173')
+
+
+class ForgotPasswordView(APIView):
+    """POST /v1/auth/password/forgot/ {email} - emails a link to set a new password.
+
+    Always answers the same way, so it can't be used to find out who has an account.
+    """
+    permission_classes = [AllowAny]
+    authentication_classes = []
+    throttle_scope = 'password_reset'
+    MESSAGE = 'If an account exists for this email, we have sent a link to reset the password. Please check your inbox.'
+
+    def post(self, request):
+        import logging
+        from django.conf import settings
+        from django.contrib.auth.tokens import default_token_generator
+        from django.core.mail import EmailMultiAlternatives
+        from django.template.loader import render_to_string
+        from django.utils.encoding import force_bytes
+        from django.utils.http import urlsafe_base64_encode
+        from urllib.parse import urlencode
+
+        email = str(request.data.get('email') or '').strip()
+        if not email or '@' not in email:
+            return Response({'email': ['Enter the email address of your account.']}, status=status.HTTP_400_BAD_REQUEST)
+
+        user = User.objects.filter(email__iexact=email, is_active=True).first()
+        # Staff accounts are managed in the ERP, not reset from the shop.
+        if user and not (getattr(user, 'is_staff', False) or getattr(user, 'is_superuser', False)):
+            query = urlencode({
+                'uid': urlsafe_base64_encode(force_bytes(user.pk)),
+                'token': default_token_generator.make_token(user),
+            })
+            context = {
+                'name': user.first_name or user.name or 'there',
+                'link': f'{_storefront_url(request)}/reset-password?{query}',
+                'hours': max(1, settings.PASSWORD_RESET_TIMEOUT // 3600),
+            }
+            try:
+                message = EmailMultiAlternatives(
+                    subject='Reset your Kalashwet password',
+                    body=render_to_string('user/emails/password_reset.txt', context),
+                    from_email=settings.DEFAULT_FROM_EMAIL,
+                    to=[user.email],
+                )
+                message.attach_alternative(render_to_string('user/emails/password_reset.html', context), 'text/html')
+                message.send(fail_silently=False)
+            except Exception:
+                logging.getLogger(__name__).exception('Could not send password reset email to user %s.', user.pk)
+        return Response({'detail': self.MESSAGE})
+
+
+class ResetPasswordView(APIView):
+    """POST /v1/auth/password/reset/ {uid, token, password} - sets the new password from the email link."""
+    permission_classes = [AllowAny]
+    authentication_classes = []
+    throttle_scope = 'password_reset_confirm'
+
+    def post(self, request):
+        from django.contrib.auth.password_validation import validate_password
+        from django.contrib.auth.tokens import default_token_generator
+        from django.core.exceptions import ValidationError
+        from django.utils.encoding import force_str
+        from django.utils.http import urlsafe_base64_decode
+
+        uid = str(request.data.get('uid') or '')
+        token = str(request.data.get('token') or '')
+        password = str(request.data.get('password') or '')
+        invalid = Response({'detail': 'This reset link is invalid or has expired. Please ask for a new one.'},
+                           status=status.HTTP_400_BAD_REQUEST)
+        try:
+            user = User.objects.filter(pk=force_str(urlsafe_base64_decode(uid)), is_active=True).first()
+        except (TypeError, ValueError, OverflowError):
+            user = None
+        if not user or getattr(user, 'is_staff', False) or getattr(user, 'is_superuser', False) \
+                or not default_token_generator.check_token(user, token):
+            return invalid
+        try:
+            validate_password(password, user)
+        except ValidationError as exc:
+            return Response({'password': list(exc.messages)}, status=status.HTTP_400_BAD_REQUEST)
+        user.set_password(password)  # also makes the link unusable
+        user.save(update_fields=['password'])
+        return Response({'detail': 'Your password has been changed. You can now log in with it.'})
+
+
 class CustomerRegisterView(APIView):
     """POST /v1/auth/register/ - registers a customer account."""
     permission_classes = [AllowAny]

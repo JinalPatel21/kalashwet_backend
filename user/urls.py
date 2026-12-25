@@ -8,6 +8,8 @@ urlpatterns = [
     path('auth/refresh/', views.ThrottledTokenRefreshView.as_view(), name='token-refresh'),
     path('auth/otp/send/', views.SendOtpView.as_view(), name='send-otp'),
     path('auth/otp/verify/', views.VerifyOtpView.as_view(), name='verify-otp'),
+    path('auth/password/forgot/', views.ForgotPasswordView.as_view(), name='forgot-password'),
+    path('auth/password/reset/', views.ResetPasswordView.as_view(), name='reset-password'),
     path('me/', views.MeView.as_view(), name='me'),
     path('staff-users/', views.StaffAccountCreateView.as_view(), name='staff-user-create'),
 

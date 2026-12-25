@@ -155,8 +155,18 @@ REST_FRAMEWORK = {
         'cart_quote': os.environ.get('THROTTLE_CART_QUOTE', '60/min'),
         'register': os.environ.get('THROTTLE_REGISTER', '10/hour'),
         'token_refresh': os.environ.get('THROTTLE_TOKEN_REFRESH', '60/min'),
+        'password_reset': os.environ.get('THROTTLE_PASSWORD_RESET', '5/hour'),
+        'review': os.environ.get('THROTTLE_REVIEW', '20/hour'),
+        'newsletter': os.environ.get('THROTTLE_NEWSLETTER', '10/hour'),
+        'password_reset_confirm': os.environ.get('THROTTLE_PASSWORD_RESET_CONFIRM', '20/hour'),
     },
 }
+
+# Password reset links: valid for 1 hour, and they point at the storefront.
+PASSWORD_RESET_TIMEOUT = 60 * 60
+# Website address used in reset emails when the request's own origin is not
+# one of CORS_ALLOWED_ORIGINS. Set it to the live site, e.g. https://kalashwet.com
+STOREFRONT_URL = os.environ.get('STOREFRONT_URL', '').strip().rstrip('/')
 
 
 MIDDLEWARE = [

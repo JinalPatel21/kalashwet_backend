@@ -37,7 +37,12 @@ class StoreShippingSettingsView(generics.GenericAPIView):
         return settings
 
     def get(self, request):
-        return Response(self.get_serializer(self.get_object()).data)
+        from django.conf import settings as django_settings
+
+        data = dict(self.get_serializer(self.get_object()).data)
+        # The website hides card / UPI payment until Razorpay keys are set.
+        data['online_payments'] = bool(django_settings.RAZORPAY_KEY_ID and django_settings.RAZORPAY_KEY_SECRET)
+        return Response(data)
 
     def patch(self, request):
         instance = self.get_object()

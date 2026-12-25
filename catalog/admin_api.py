@@ -13,7 +13,7 @@ from .models import (
     BrandDifference, Category, Collection, DiamondCut, FeaturedProduct,
     FounderProfile, GiftGuide, HomeBanner, InstagramPost, InstagramProfile,
     JewelleryVideo, LatestInsight, NavigationFeature, Product, ProductMedia,
-    InventoryMovement, InventoryStock, Stone, StoreFAQ, Variant,
+    InventoryMovement, InventoryStock, NewsletterSubscriber, Review, Stone, StoreFAQ, Variant,
 )
 from orders.models import Order
 from orders.serializer import OrderSerializer
@@ -53,6 +53,34 @@ router = DefaultRouter()
 register_model(router, 'categories', Category)
 register_model(router, 'collections', Collection)
 register_model(router, 'products', Product)
+
+
+class ReviewAdminSerializer(serializers.ModelSerializer):
+    """Staff see who wrote a review and can hide it; they don't rewrite it."""
+    product_name = serializers.CharField(source='product.name', read_only=True)
+    customer = serializers.SerializerMethodField()
+    name = serializers.SerializerMethodField()
+
+    class Meta:
+        model = Review
+        fields = '__all__'
+        read_only_fields = ('id', 'created_at', 'updated_at', 'product', 'user', 'rating', 'title', 'body', 'is_verified_buyer')
+
+    def get_customer(self, obj):
+        return obj.user.email or obj.user.phone or str(obj.user_id)
+
+    def get_name(self, obj):
+        return f"{'★' * obj.rating}{'☆' * (5 - obj.rating)} {obj.product.name}"
+
+
+class ReviewAdminViewSet(AdminModelViewSet):
+    queryset = Review.objects.select_related('product', 'user').all()
+    serializer_class = ReviewAdminSerializer
+    http_method_names = ['get', 'patch', 'put', 'delete', 'head', 'options']
+
+
+router.register('reviews', ReviewAdminViewSet, basename='admin-reviews')
+register_model(router, 'newsletter-subscribers', NewsletterSubscriber)
 
 
 class ProductMediaAdminSerializer(serializers.ModelSerializer):

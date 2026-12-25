@@ -3,6 +3,28 @@ from pricing.services import DIAMOND_TYPES, compute_variant_price, product_diamo
 from .models import Category, Collection, Product, ProductMedia, Variant, Stone
 
 
+
+GOLD_METALS = {'gold', 'rose_gold', 'white_gold'}
+
+
+def listing_variants(product, params=None):
+    """Variants a shop card is priced from.
+
+    The shopper's metal / purity filter first; otherwise gold (a gold piece shows its
+    gold price, not the cheaper 925 silver version). In-stock variants are preferred.
+    """
+    all_variants = list(product.variants.all())
+    pool = [v for v in all_variants if v.in_stock] or all_variants
+    params = params or {}
+    metals = {m.strip() for m in (params.get('metal') or '').split(',') if m.strip()}
+    purities = {p.strip() for p in (params.get('purity') or '').split(',') if p.strip()}
+    if metals & GOLD_METALS:
+        metals |= GOLD_METALS
+    picked = [v for v in pool if (not metals or v.metal in metals) and (not purities or v.purity in purities)]
+    if not metals and not purities:
+        picked = [v for v in pool if v.metal in GOLD_METALS] or pool
+    return picked or pool
+
 class CategorySerializer(serializers.ModelSerializer):
     product_count = serializers.IntegerField(read_only=True)
     image = serializers.SerializerMethodField()
@@ -58,7 +80,7 @@ class VariantSerializer(serializers.ModelSerializer):
         fields = [
             'id', 'sku', 'metal', 'purity', 'size',
             'gross_weight', 'net_weight', 'price', 'mrp',
-            'price_breakup', 'in_stock', 'diamond_prices'
+            'price_breakup', 'in_stock', 'diamond_prices', 'stone_factor'
         ]
 
     def _get_price_data(self, obj):
@@ -109,8 +131,8 @@ class ProductSummarySerializer(serializers.ModelSerializer):
         if not hasattr(obj, '_cheapest_variant'):
             # Filter in Python so the view's prefetch_related('variants') is used
             # (.filter() would run one query per product).
-            all_variants = list(obj.variants.all())
-            variants = [v for v in all_variants if v.in_stock] or all_variants
+            request = self.context.get('request')
+            variants = listing_variants(obj, request.query_params if request else None)
             cheapest = None
             lowest_price = float('inf')
             for v in variants:
@@ -140,7 +162,9 @@ class ProductSummarySerializer(serializers.ModelSerializer):
         # Photos only (videos are shown on the product page); the cheapest variant's colour first.
         uploaded = [m for m in obj.gallery.all() if m.image and not m.video]
         colour = getattr(self._get_cheapest_variant(obj), 'metal', '')
-        uploaded.sort(key=lambda m: 0 if m.metal == colour else (1 if not m.metal else 2))
+        # Silver / platinum have no photos of their own: white gold looks the same.
+        prefer = [colour] if colour in GOLD_METALS else [colour, 'white_gold']
+        uploaded.sort(key=lambda m: prefer.index(m.metal) if m.metal in prefer else (len(prefer) if not m.metal else len(prefer) + 1))
         if uploaded:
             request = self.context.get('request')
             urls = [image.image.url for image in uploaded]

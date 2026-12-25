@@ -156,11 +156,14 @@ def compute_variant_price(variant, diamond=None):
             rate_per_ct = diamond_rates()[diamond]
         else:
             rate_per_ct = None
+        factor = Decimal(str(getattr(variant, 'stone_factor', 1) or 1))
         for s in stones:
             if rate_per_ct is not None and stone_diamond_type(s.stone_type):
-                stone_val += (Decimal(str(s.carat or 0)) * rate_per_ct).quantize(Decimal('1'), rounding=ROUND_HALF_UP)
-            else:
+                stone_val += (Decimal(str(s.carat or 0)) * factor * rate_per_ct).quantize(Decimal('1'), rounding=ROUND_HALF_UP)
+            elif factor == 1:
                 stone_val += Decimal(str(s.price))
+            else:
+                stone_val += (Decimal(str(s.price)) * factor).quantize(Decimal('1'), rounding=ROUND_HALF_UP)
 
     discount = Decimal(str(getattr(variant, 'discount', 0)))
 

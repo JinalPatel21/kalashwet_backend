@@ -87,8 +87,8 @@ class Product(TimeStampedModel):
     collection = models.ForeignKey(Collection, on_delete=models.SET_NULL, null=True, blank=True, related_name='products')
     description = models.TextField(blank=True, default='')
     gender = models.CharField(max_length=20, choices=Gender.choices, default=Gender.WOMEN)
-    rating = models.DecimalField(max_digits=3, decimal_places=2, default=4.8)
-    review_count = models.IntegerField(default=12)
+    rating = models.DecimalField(max_digits=3, decimal_places=2, default=0)
+    review_count = models.IntegerField(default=0)
     badge = models.CharField(max_length=50, blank=True, null=True)  # "Bestseller", "New", etc.
     has_diamonds = models.BooleanField(default=False)
     sizes_available = models.BooleanField(default=True)
@@ -326,6 +326,9 @@ class Variant(TimeStampedModel):
     making_pct = models.DecimalField(max_digits=5, decimal_places=2, default=15.0)
     discount = models.DecimalField(max_digits=10, decimal_places=2, default=0.0)
     in_stock = models.BooleanField(default=True)
+    # Share of the product's stones in this size: a 7.5" line bracelet drawn at
+    # 7" has 7.5 / 7 of the diamonds. 1 = the stones as listed on the product.
+    stone_factor = models.DecimalField(max_digits=6, decimal_places=4, default=1)
 
     class Meta:
         ordering = ['purity', 'size']
@@ -382,3 +385,56 @@ class Stone(TimeStampedModel):
 
     def __str__(self):
         return f'{self.stone_type} ({self.carat} ct) on {self.product.name}'
+
+
+class Review(TimeStampedModel):
+    """A customer's star rating and review of a product (one per customer per product)."""
+    product = models.ForeignKey(Product, on_delete=models.CASCADE, related_name='reviews')
+    user = models.ForeignKey('user.User', on_delete=models.CASCADE, related_name='product_reviews')
+    rating = models.PositiveSmallIntegerField()  # 1-5 stars
+    title = models.CharField(max_length=120, blank=True, default='')
+    body = models.TextField(max_length=2000, blank=True, default='')
+    # Bought this product (an order of it was confirmed, shipped or delivered).
+    is_verified_buyer = models.BooleanField(default=False)
+    # Staff can hide a review from the website without deleting it.
+    is_active = models.BooleanField(default=True)
+
+    class Meta:
+        ordering = ['-created_at']
+        constraints = [models.UniqueConstraint(fields=['product', 'user'], name='one_review_per_customer_per_product')]
+
+    def __str__(self):
+        return f'{self.rating}* {self.product.name} by {self.user}'
+
+    def save(self, *args, **kwargs):
+        self.rating = max(1, min(5, int(self.rating or 1)))
+        super().save(*args, **kwargs)
+        refresh_product_rating(self.product)
+
+    def delete(self, *args, **kwargs):
+        product = self.product
+        result = super().delete(*args, **kwargs)
+        refresh_product_rating(product)
+        return result
+
+
+def refresh_product_rating(product):
+    """Keep Product.rating / review_count equal to its visible reviews."""
+    from django.db.models import Avg, Count
+
+    stats = product.reviews.filter(is_active=True).aggregate(avg=Avg('rating'), count=Count('id'))
+    product.rating = round(stats['avg'] or 0, 2)
+    product.review_count = stats['count'] or 0
+    product.save(update_fields=['rating', 'review_count'])
+
+
+class NewsletterSubscriber(TimeStampedModel):
+    """An email left in the website footer for new-launch news."""
+    email = models.EmailField(unique=True)
+    is_active = models.BooleanField(default=True)
+
+    class Meta:
+        ordering = ['-created_at']
+
+    def __str__(self):
+        return self.email

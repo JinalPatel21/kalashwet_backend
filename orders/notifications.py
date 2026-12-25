@@ -24,6 +24,9 @@ def _email_context(order, intro):
         item['quantity'] = quantity
         item['line_total_display'] = _rupees(unit_price * quantity)
         item['image'] = item.get('image') or ''
+        # Link to the product's review form (only when the shop's public address is set).
+        storefront = getattr(settings, 'STOREFRONT_URL', '')
+        item['review_url'] = f"{storefront}/product/{item['product_slug']}#reviews" if storefront and item.get('product_slug') else ''
         description = [item.get('purity'), item.get('metal'), item.get('diamond_label'), f"Size {item['size']}" if item.get('size') else None]
         item['variant_description'] = ' · '.join(str(part) for part in description if part) or 'Kalashwet design'
         items.append(item)
@@ -66,6 +69,8 @@ def send_order_email(order, event='status'):
     else:
         subject = f'Order {order.number} update: {status_label}'
         intro = f'Your order status is now {status_label}.'
+        if order.status == 'delivered':
+            intro = 'Your order has been delivered. We hope you love it! A short review helps other shoppers choose with confidence.'
         template = 'orders/emails/order_status'
 
     try:
