@@ -6,8 +6,10 @@ from rest_framework.exceptions import ValidationError
 from rest_framework.permissions import AllowAny
 from rest_framework.response import Response
 from rest_framework.views import APIView
-from pricing.services import compute_variant_price
-from .models import BrandDifference, Category, Collection, DiamondCut, FeaturedProduct, FounderProfile, GiftGuide, HomeBanner, InstagramPost, InstagramProfile, JewelleryVideo, LatestInsight, NavigationFeature, Product, Stone, StoreFAQ, Variant
+from pricing.services import compute_variant_price, WEB_HIDDEN_METALS
+from . import image_opt as img
+from .image_opt import opt_url
+from .models import instagram_embed_url, BrandDifference, Category, Collection, DiamondCut, FeaturedProduct, FounderProfile, GiftGuide, HomeBanner, HomeBudget, HomeOccasion, HomePromise, HomeSection, InstagramPost, InstagramProfile, JewelleryVideo, LatestInsight, NavigationFeature, Product, Stone, StoreFAQ, Variant
 from .serializer import (
     CategorySerializer, CollectionSerializer,
     ProductSummarySerializer, ProductDetailSerializer
@@ -31,7 +33,8 @@ class HomeView(APIView):
                 'subtitle': banner.subtitle,
                 'cta': banner.cta,
                 'link': banner.link,
-                'image': request.build_absolute_uri(banner.image.url) if banner.image else None,
+                'image': opt_url(request, banner.image, img.BANNER) if banner.image else None,
+                'mobile_image': opt_url(request, banner.mobile_image, img.BANNER_PHONE) if banner.mobile_image else None,
             }
             for banner in HomeBanner.objects.filter(show_on_home=True, is_active=True)
             if banner.image
@@ -40,7 +43,7 @@ class HomeView(APIView):
             {
                 'id': str(cut.pk),
                 'name': cut.name,
-                'image': request.build_absolute_uri(cut.image.url),
+                'image': opt_url(request, cut.image, img.ICON),
             }
             for cut in DiamondCut.objects.filter(show_on_home=True, is_active=True)
         ]
@@ -50,12 +53,12 @@ class HomeView(APIView):
             bestsellers = Product.objects.filter(is_active=True).select_related('category').prefetch_related('variants', 'stones', 'gallery')[:8]
         new_arrivals = Product.objects.filter(is_active=True).order_by('-created_at').select_related('category').prefetch_related('variants', 'stones', 'gallery')[:8]
         featured_products = []
-        for item in FeaturedProduct.objects.filter(is_active=True, product__is_active=True).select_related('product__category').prefetch_related('product__variants', 'product__stones', 'product__gallery')[:8]:
+        for item in FeaturedProduct.objects.filter(is_active=True, product__is_active=True).select_related('product__category').prefetch_related('product__variants', 'product__stones', 'product__gallery')[:10]:  # 10 fills two rows of 5 on big screens
             product_data = ProductSummarySerializer(item.product, context={'request': request}).data
-            product_data['images'] = [request.build_absolute_uri(item.image.url)]
+            product_data['images'] = [opt_url(request, item.image, img.TILE)]
             featured_products.append(product_data)
         gift_guides = [
-            {'id': str(item.pk), 'title': item.title, 'image': request.build_absolute_uri(item.image.url), 'cta': item.cta, 'link': item.link}
+            {'id': str(item.pk), 'title': item.title, 'image': opt_url(request, item.image, img.TILE), 'cta': item.cta, 'link': item.link}
             for item in GiftGuide.objects.filter(is_active=True)
         ]
         jewellery_videos = [
@@ -63,7 +66,7 @@ class HomeView(APIView):
                 'id': str(item.pk),
                 'title': item.title,
                 'video': request.build_absolute_uri(item.video.url),
-                'thumbnail': request.build_absolute_uri(item.thumbnail.url) if item.thumbnail else None,
+                'thumbnail': opt_url(request, item.thumbnail, img.TILE) if item.thumbnail else None,
             }
             for item in JewelleryVideo.objects.filter(is_active=True)
         ]
@@ -75,14 +78,14 @@ class HomeView(APIView):
                 'role': founder.role,
                 'quote': founder.quote,
                 'story': founder.story,
-                'image': request.build_absolute_uri(founder.image.url),
+                'image': opt_url(request, founder.image, img.GALLERY),
             }
         latest_insights = [
             {
                 'id': str(item.pk),
                 'title': item.title,
                 'excerpt': item.excerpt,
-                'image': request.build_absolute_uri(item.image.url),
+                'image': opt_url(request, item.image, img.TILE),
                 'link': item.link,
             }
             for item in LatestInsight.objects.filter(is_active=True)[:8]
@@ -92,7 +95,7 @@ class HomeView(APIView):
                 'id': str(item.pk),
                 'title': item.title,
                 'subtitle': item.subtitle,
-                'image': request.build_absolute_uri(item.image.url),
+                'image': opt_url(request, item.image, img.TILE),
             }
             for item in BrandDifference.objects.filter(is_active=True)[:8]
         ]
@@ -104,15 +107,41 @@ class HomeView(APIView):
         instagram_posts = [
             {
                 'id': str(item.pk),
-                'image': request.build_absolute_uri(item.image.url),
+                'image': opt_url(request, item.image, img.TILE) if item.image else None,
+                'embed_url': instagram_embed_url(item.post_url),
+                'video': request.build_absolute_uri(item.video.url) if item.video else None,
                 'alt_text': item.alt_text,
                 'link': item.post_url or (instagram_profile.profile_url if instagram_profile else ''),
             }
             for item in InstagramPost.objects.filter(is_active=True)[:12]
+            if item.image or item.video or instagram_embed_url(item.post_url)
         ]
         faqs = [
             {'id': str(item.pk), 'question': item.question, 'answer': item.answer}
             for item in StoreFAQ.objects.filter(is_active=True)[:20]
+        ]
+        # Home page layout from Central Admin: every section with its title, on/off and order.
+        sections = [
+            {'key': item.key, 'title': item.title, 'subtitle': item.subtitle, 'is_active': item.is_active}
+            for item in HomeSection.objects.all()
+        ]
+        promises = [
+            {'id': str(item.pk), 'title': item.title, 'text': item.text}
+            for item in HomePromise.objects.filter(is_active=True)
+        ]
+        occasions = []
+        for item in HomeOccasion.objects.filter(is_active=True).select_related('product').prefetch_related('product__gallery'):
+            # An uploaded photo fills the tile; otherwise the chosen product's photo sits on the tile colour.
+            image, is_photo = None, False
+            if item.image:
+                image, is_photo = opt_url(request, item.image, img.TILE), True
+            elif item.product_id:
+                images = ProductSummarySerializer(item.product, context={'request': request}).data.get('images') or []
+                image = images[0] if images else None
+            occasions.append({'id': str(item.pk), 'title': item.title, 'text': item.text, 'link': item.link, 'tint': item.tint or '#f3e6dc', 'image': image, 'is_photo': is_photo})
+        budgets = [
+            {'id': str(item.pk), 'label': item.label, 'amount': item.amount, 'link': item.link}
+            for item in HomeBudget.objects.filter(is_active=True)
         ]
         navigation_feature = NavigationFeature.objects.filter(is_active=True).first()
         navigation_feature_data = {
@@ -120,13 +149,13 @@ class HomeView(APIView):
             'title': navigation_feature.title,
             'cta': navigation_feature.cta,
             'link': navigation_feature.link,
-            'image': request.build_absolute_uri(navigation_feature.image.url) if navigation_feature.image else None,
+            'image': opt_url(request, navigation_feature.image, img.TILE) if navigation_feature.image else None,
         } if navigation_feature else None
 
         return Response({
             'banners': banners,
             'diamond_cuts': diamond_cuts,
-            'featured_collections': CollectionSerializer(collections, many=True).data,
+            'featured_collections': CollectionSerializer(collections, many=True, context={'request': request}).data,
             'featured_products': featured_products,
             'gift_guides': gift_guides,
             'jewellery_videos': jewellery_videos,
@@ -137,6 +166,10 @@ class HomeView(APIView):
             'instagram_posts': instagram_posts,
             'faqs': faqs,
             'navigation_feature': navigation_feature_data,
+            'sections': sections,
+            'promises': promises,
+            'occasions': occasions,
+            'budgets': budgets,
             'bestsellers': ProductSummarySerializer(bestsellers, many=True, context={'request': request}).data,
             'new_arrivals': ProductSummarySerializer(new_arrivals, many=True, context={'request': request}).data,
         })
@@ -191,11 +224,12 @@ class ProductListView(generics.ListAPIView):
         gold = {'gold', 'rose_gold', 'white_gold'}
         # How many designs have each option (shown next to it in the sidebar).
         metal_products = {}
-        for product_id, metal in Variant.objects.filter(product_id__in=ids).values_list('product_id', 'metal').distinct():
+        web_variants = Variant.objects.filter(product_id__in=ids).exclude(metal__in=WEB_HIDDEN_METALS)  # no 925 silver on the website
+        for product_id, metal in web_variants.values_list('product_id', 'metal').distinct():
             for key in (gold if metal in gold else {metal}):  # every gold piece is made in all three colours
                 metal_products.setdefault(key, set()).add(product_id)
         purity_products = {}
-        for product_id, purity in Variant.objects.filter(product_id__in=ids).values_list('product_id', 'purity').distinct():
+        for product_id, purity in web_variants.values_list('product_id', 'purity').distinct():
             purity_products.setdefault(purity, set()).add(product_id)
         gender_products = {}
         for product_id, gender in base.values_list('id', 'gender'):

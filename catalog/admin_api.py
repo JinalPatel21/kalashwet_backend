@@ -9,9 +9,10 @@ from rest_framework.routers import DefaultRouter
 from rest_framework.views import APIView
 from django.db.models import Q, Sum
 from django.utils import timezone
+from .models import instagram_embed_url
 from .models import (
     BrandDifference, Category, Collection, DiamondCut, FeaturedProduct,
-    FounderProfile, GiftGuide, HomeBanner, InstagramPost, InstagramProfile,
+    FounderProfile, GiftGuide, HomeBanner, HomeBudget, HomeOccasion, HomePromise, HomeSection, InstagramPost, InstagramProfile,
     JewelleryVideo, LatestInsight, NavigationFeature, Product, ProductMedia,
     InventoryMovement, InventoryStock, NewsletterSubscriber, Review, Stone, StoreFAQ, Variant,
 )
@@ -142,9 +143,40 @@ register_model(router, 'founder', FounderProfile)
 register_model(router, 'insights', LatestInsight)
 register_model(router, 'brand-differences', BrandDifference)
 register_model(router, 'instagram-profile', InstagramProfile)
-register_model(router, 'instagram-posts', InstagramPost)
+
+
+class InstagramPostAdminSerializer(serializers.ModelSerializer):
+    class Meta:
+        model = InstagramPost
+        fields = '__all__'
+        read_only_fields = ('id', 'created_at', 'updated_at')
+
+    def validate(self, attrs):
+        # A post needs an uploaded image or a post link the website can show directly.
+        image = attrs.get('image', getattr(self.instance, 'image', None))
+        video = attrs.get('video', getattr(self.instance, 'video', None))
+        post_url = attrs.get('post_url', getattr(self.instance, 'post_url', ''))
+        if video and not str(getattr(video, 'name', video)).lower().endswith(('.mp4', '.webm', '.mov')):
+            raise serializers.ValidationError({'video': 'Upload an MP4, WebM or MOV video.'})
+        if not image and not video and not post_url:
+            raise serializers.ValidationError({'post_url': 'Upload an image or paste the Instagram post link.'})
+        if not image and not video and not instagram_embed_url(post_url):
+            raise serializers.ValidationError({'post_url': 'Paste a post or reel link, like https://www.instagram.com/p/ABC123/'})
+        return attrs
+
+
+class InstagramPostAdminViewSet(AdminModelViewSet):
+    queryset = InstagramPost.objects.all()
+    serializer_class = InstagramPostAdminSerializer
+
+
+router.register('instagram-posts', InstagramPostAdminViewSet, basename='instagram-posts')
 register_model(router, 'faqs', StoreFAQ)
 register_model(router, 'navigation-feature', NavigationFeature)
+register_model(router, 'home-sections', HomeSection)
+register_model(router, 'home-promises', HomePromise)
+register_model(router, 'home-occasions', HomeOccasion)
+register_model(router, 'home-budgets', HomeBudget)
 
 
 class CouponAdminSerializer(serializers.ModelSerializer):

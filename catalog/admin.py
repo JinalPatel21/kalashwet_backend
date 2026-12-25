@@ -1,5 +1,5 @@
 from django.contrib import admin
-from .models import BrandDifference, Category, Collection, DiamondCut, FeaturedProduct, FounderProfile, GiftGuide, HomeBanner, InstagramPost, InstagramProfile, JewelleryVideo, LatestInsight, NavigationFeature, Product, ProductMedia, Stone, StoreFAQ, Variant
+from .models import BrandDifference, Category, Collection, DiamondCut, FeaturedProduct, FounderProfile, GiftGuide, HomeBanner, HomeBudget, HomeOccasion, HomePromise, HomeSection, InstagramPost, InstagramProfile, JewelleryVideo, LatestInsight, NavigationFeature, Product, ProductMedia, Stone, StoreFAQ, Variant
 
 
 @admin.register(Category)
@@ -178,3 +178,29 @@ class NewsletterSubscriberAdmin(admin.ModelAdmin):
     list_display = ('email', 'is_active', 'created_at')
     list_filter = ('is_active',)
     search_fields = ('email',)
+
+
+@admin.register(HomeSection)
+class HomeSectionAdmin(admin.ModelAdmin):
+    list_display = ('key', 'title', 'is_active', 'sort_order')
+    list_editable = ('title', 'is_active', 'sort_order')
+    ordering = ('sort_order',)
+
+
+@admin.register(HomePromise)
+class HomePromiseAdmin(admin.ModelAdmin):
+    list_display = ('title', 'text', 'is_active', 'sort_order')
+    list_editable = ('is_active', 'sort_order')
+
+
+@admin.register(HomeOccasion)
+class HomeOccasionAdmin(admin.ModelAdmin):
+    list_display = ('title', 'product', 'is_active', 'sort_order')
+    list_editable = ('is_active', 'sort_order')
+    autocomplete_fields = ('product',)
+
+
+@admin.register(HomeBudget)
+class HomeBudgetAdmin(admin.ModelAdmin):
+    list_display = ('label', 'amount', 'link', 'is_active', 'sort_order')
+    list_editable = ('is_active', 'sort_order')

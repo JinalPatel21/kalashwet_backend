@@ -100,6 +100,16 @@ def stone_diamond_type(stone_type):
     return None
 
 
+# Not sold on the website (they stay in the ERP): 925 silver versions and CZ stones.
+WEB_HIDDEN_METALS = {'silver'}
+WEB_HIDDEN_DIAMOND_TYPES = {'cz'}
+WEB_DIAMOND_TYPES = [(key, label) for key, label in DIAMOND_TYPES if key not in WEB_HIDDEN_DIAMOND_TYPES]
+
+
+def web_variant_ok(variant):
+    return variant.metal not in WEB_HIDDEN_METALS
+
+
 def product_diamond_type(product):
     """The type the product's diamonds are recorded as, or None when it has no diamonds."""
     for stone in product.stones.all():

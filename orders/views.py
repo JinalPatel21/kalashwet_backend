@@ -9,7 +9,7 @@ from rest_framework.response import Response
 from rest_framework.views import APIView
 from catalog.models import Variant
 from core.services.sequences import next_order_number
-from pricing.services import DIAMOND_TYPES, compute_variant_price, evaluate_coupon, get_shipping_fee, product_diamond_type
+from pricing.services import DIAMOND_TYPES, WEB_DIAMOND_TYPES, WEB_HIDDEN_METALS, compute_variant_price, evaluate_coupon, get_shipping_fee, product_diamond_type
 from .models import Order
 from .notifications import send_order_email
 from .serializer import OrderSerializer
@@ -51,7 +51,7 @@ class OrderListCreateView(APIView):
                 return Response({'items': ['Quantity must be a whole number.']}, status=status.HTTP_400_BAD_REQUEST)
 
             variant = Variant.objects.filter(pk=variant_id).first() if variant_id.isdigit() else None
-            if not variant or not variant.product.is_active:
+            if not variant or not variant.product.is_active or variant.metal in WEB_HIDDEN_METALS:
                 return Response({'detail': f'Item {variant_id} is no longer available.'}, status=status.HTTP_400_BAD_REQUEST)
 
             if not variant.in_stock:
@@ -61,7 +61,7 @@ class OrderListCreateView(APIView):
             # natural); only for pieces set with diamonds.
             diamond = str(item.get('diamond') or '').strip() or None
             default_diamond = product_diamond_type(variant.product)
-            if diamond and (not default_diamond or diamond not in dict(DIAMOND_TYPES)):
+            if diamond and (not default_diamond or diamond not in dict(WEB_DIAMOND_TYPES)):
                 return Response({'items': [f'Diamond type "{diamond}" is not available for {variant.product.name}.']},
                                 status=status.HTTP_400_BAD_REQUEST)
             line_diamond = diamond or default_diamond
@@ -217,7 +217,7 @@ class CartQuoteView(APIView):
                 items.append({'variant_id': variant_id, 'diamond': diamond, 'unit_price': None, 'in_stock': False, 'available': False})
                 continue
             default_diamond = product_diamond_type(variant.product)
-            ok = not diamond or (default_diamond and diamond in dict(DIAMOND_TYPES))
+            ok = variant.metal not in WEB_HIDDEN_METALS and (not diamond or (default_diamond and diamond in dict(WEB_DIAMOND_TYPES)))
             price = compute_variant_price(variant, diamond if ok else None)[0]
             items.append({
                 'variant_id': variant_id,

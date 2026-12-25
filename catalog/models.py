@@ -47,6 +47,8 @@ class HomeBanner(TimeStampedModel):
     cta = models.CharField(max_length=60, blank=True, default='Shop now')
     link = models.CharField(max_length=500, blank=True, default='/jewellery')
     image = models.ImageField(upload_to='banners/')
+    # Optional tall picture for phones (e.g. 1080 x 1350). Without it phones show the wide picture.
+    mobile_image = models.ImageField(upload_to='banners/mobile/', max_length=255, blank=True, null=True)
     show_on_home = models.BooleanField(default=True)
     is_active = models.BooleanField(default=True)
     sort_order = models.PositiveIntegerField(default=0)
@@ -253,7 +255,10 @@ class InstagramProfile(TimeStampedModel):
 
 
 class InstagramPost(TimeStampedModel):
-    image = models.ImageField(upload_to='instagram/', max_length=255)
+    # Image is optional: with only a post link, the website shows the post itself (Instagram embed).
+    image = models.ImageField(upload_to='instagram/', max_length=255, blank=True, null=True)
+    # Optional reel video file (MP4). Instagram's own player cannot autoplay; an uploaded video can.
+    video = models.FileField(upload_to='instagram/videos/', max_length=255, blank=True, null=True)
     alt_text = models.CharField(max_length=160, blank=True, default='')
     post_url = models.URLField(max_length=300, blank=True, default='')
     is_active = models.BooleanField(default=True)
@@ -264,6 +269,25 @@ class InstagramPost(TimeStampedModel):
 
     def __str__(self):
         return self.alt_text or f'Instagram post {self.pk}'
+
+    def clean(self):
+        from django.core.exceptions import ValidationError
+
+        if not self.image and not self.video and not self.post_url:
+            raise ValidationError('Upload an image or paste the Instagram post link.')
+        if not self.image and not self.video and not instagram_embed_url(self.post_url):
+            raise ValidationError({'post_url': 'Paste a post or reel link, like https://www.instagram.com/p/ABC123/'})
+
+
+def instagram_embed_url(post_url):
+    """https://www.instagram.com/p/CODE/ (or /reel/, /tv/) -> its official embed address."""
+    import re
+
+    match = re.search(r'instagram\.com/(?:[\w.]+/)?(p|reel|reels|tv)/([\w-]+)', post_url or '')
+    if not match:
+        return ''
+    kind = 'reel' if match.group(1) in ('reel', 'reels') else match.group(1)
+    return f'https://www.instagram.com/{kind}/{match.group(2)}/embed/'
 
 
 class StoreFAQ(TimeStampedModel):
@@ -295,6 +319,84 @@ class NavigationFeature(TimeStampedModel):
 
     def __str__(self):
         return self.title
+
+
+class HomeSection(TimeStampedModel):
+    """One block of the website home page: its title, subtitle, on/off and position."""
+
+    class Key(models.TextChoices):
+        PROMISES = 'promises', 'Promise band'
+        OCCASIONS = 'occasions', 'Shop by occasion'
+        DIAMOND_CUTS = 'diamond_cuts', 'Shop by diamond shape'
+        COLLECTIONS = 'collections', 'Collections'
+        FEATURED = 'featured', 'Featured products'
+        DIFFERENCE = 'difference', 'Brand difference cards'
+        GIFTS = 'gifts', 'Gifts by budget'
+        VIDEOS = 'videos', 'Jewellery videos'
+        FOUNDER = 'founder', 'Founder story'
+        INSIGHTS = 'insights', 'Insights'
+        INSTAGRAM = 'instagram', 'Instagram gallery'
+        FAQ = 'faq', 'FAQs'
+
+    key = models.CharField(max_length=30, choices=Key.choices, unique=True)
+    title = models.CharField(max_length=120, blank=True, default='')
+    subtitle = models.CharField(max_length=240, blank=True, default='')
+    is_active = models.BooleanField(default=True)
+    sort_order = models.PositiveIntegerField(default=0)
+
+    class Meta:
+        ordering = ['sort_order', 'key']
+        verbose_name = 'Home section'
+        verbose_name_plural = 'Home sections'
+
+    def __str__(self):
+        return self.title or self.get_key_display()
+
+
+class HomePromise(TimeStampedModel):
+    title = models.CharField(max_length=60)
+    text = models.CharField(max_length=120, blank=True, default='')
+    is_active = models.BooleanField(default=True)
+    sort_order = models.PositiveIntegerField(default=0)
+
+    class Meta:
+        ordering = ['sort_order', 'title']
+
+    def __str__(self):
+        return self.title
+
+
+class HomeOccasion(TimeStampedModel):
+    """A "Shop by occasion" tile. Shows the uploaded photo, else the chosen product's photo."""
+
+    title = models.CharField(max_length=60)
+    text = models.CharField(max_length=120, blank=True, default='')
+    link = models.CharField(max_length=500, default='/jewellery')
+    image = models.ImageField(upload_to='home-occasions/', max_length=255, blank=True, null=True)
+    product = models.ForeignKey(Product, on_delete=models.SET_NULL, blank=True, null=True, related_name='home_occasions')
+    tint = models.CharField(max_length=20, blank=True, default='#f3e6dc')
+    is_active = models.BooleanField(default=True)
+    sort_order = models.PositiveIntegerField(default=0)
+
+    class Meta:
+        ordering = ['sort_order', 'title']
+
+    def __str__(self):
+        return self.title
+
+
+class HomeBudget(TimeStampedModel):
+    label = models.CharField(max_length=40, default='Under')
+    amount = models.CharField(max_length=40)
+    link = models.CharField(max_length=500, default='/jewellery')
+    is_active = models.BooleanField(default=True)
+    sort_order = models.PositiveIntegerField(default=0)
+
+    class Meta:
+        ordering = ['sort_order', 'id']
+
+    def __str__(self):
+        return f'{self.label} {self.amount}'
 
 
 class Variant(TimeStampedModel):
