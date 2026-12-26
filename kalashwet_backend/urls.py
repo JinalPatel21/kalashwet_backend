@@ -24,6 +24,7 @@ from reports.urls import ca_urlpatterns, dashboard_urlpatterns, profit_loss_urlp
 
 urlpatterns = [
     path(settings.ADMIN_URL, admin.site.urls),
+    path('sitemap.xml', __import__('catalog.views', fromlist=['SitemapView']).SitemapView.as_view(), name='root-sitemap'),
     path('api-auth/', include('rest_framework.urls')),
 
     # Customer storefront and central admin APIs under /v1/

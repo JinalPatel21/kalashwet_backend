@@ -453,3 +453,87 @@ class AddressDetailView(generics.RetrieveUpdateDestroyAPIView):
         if serializer.validated_data.get('is_default'):
             Address.objects.filter(user=self.request.user).exclude(pk=self.get_object().pk).update(is_default=False)
         serializer.save()
+
+
+class ChangePasswordView(APIView):
+    """POST /v1/auth/password/change/ - allow signed-in customers to update their password."""
+    permission_classes = [IsAuthenticated]
+
+    def post(self, request):
+        from django.contrib.auth.password_validation import validate_password
+        from django.core.exceptions import ValidationError
+
+        current = str(request.data.get('current_password') or '')
+        new_password = str(request.data.get('new_password') or '')
+        if not current or not new_password:
+            return Response({'detail': 'Enter your current password and new password.'}, status=status.HTTP_400_BAD_REQUEST)
+        if not request.user.check_password(current):
+            return Response({'current_password': ['Current password is incorrect.']}, status=status.HTTP_400_BAD_REQUEST)
+        try:
+            validate_password(new_password, request.user)
+        except ValidationError as exc:
+            return Response({'new_password': list(exc.messages)}, status=status.HTTP_400_BAD_REQUEST)
+        request.user.set_password(new_password)
+        request.user.save(update_fields=['password'])
+        return Response({'detail': 'Your password has been updated.'})
+
+
+class ContactInquiryView(APIView):
+    """POST /v1/contact/ - saves customer inquiries, custom design & gold scheme callbacks and emails staff."""
+    permission_classes = [AllowAny]
+    authentication_classes = []
+    throttle_scope = 'public_lookup'
+
+    def post(self, request):
+        import logging
+        import uuid
+        from django.conf import settings
+        from django.core.mail import send_mail
+        from core.models import ERPSettings
+
+        name = str(request.data.get('name') or '').strip()[:120]
+        contact = str(request.data.get('contact') or '').strip()[:120]
+        topic = str(request.data.get('topic') or 'General inquiry').strip()[:120]
+        message = str(request.data.get('message') or '').strip()[:2000]
+
+        if not name or not contact or not message:
+            return Response(
+                {'detail': 'Please enter your name, phone or email, and message.'},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        # Persist in ERPSettings JSON so Central Admin can always view/manage every lead and restock alert.
+        store, _ = ERPSettings.objects.get_or_create(key='storefront_inquiries', defaults={'data': {'items': []}})
+        data = dict(store.data or {})
+        items = list(data.get('items') or [])
+        items.insert(0, {
+            'id': uuid.uuid4().hex[:12],
+            'name': name,
+            'contact': contact,
+            'topic': topic,
+            'message': message,
+            'status': 'new',
+            'created_at': timezone.now().isoformat(),
+        })
+        data['items'] = items[:500]
+        store.data = data
+        store.save(update_fields=['data', 'updated_at'])
+
+        recipients = [addr for _, addr in getattr(settings, 'ADMINS', []) if addr]
+        if not recipients and getattr(settings, 'DEFAULT_FROM_EMAIL', ''):
+            recipients = [settings.DEFAULT_FROM_EMAIL]
+
+        if recipients and getattr(settings, 'EMAIL_HOST', ''):
+            body = f"Name: {name}\nContact: {contact}\nTopic: {topic}\n\nMessage:\n{message}\n"
+            try:
+                send_mail(
+                    subject=f'[Kalashwet Storefront] {topic} from {name}',
+                    message=body,
+                    from_email=settings.DEFAULT_FROM_EMAIL,
+                    recipient_list=recipients,
+                    fail_silently=False,
+                )
+            except Exception:
+                logging.getLogger(__name__).exception('Failed to email storefront contact inquiry (saved to admin inbox).')
+
+        return Response({'detail': 'Thank you! Our team has received your request and will reach out shortly.'})

@@ -8,16 +8,29 @@ Status: {{ status_label }}
 Payment: {{ payment_label }}
 
 YOUR JEWELLERY
-{% for item in items %}- {{ item.name }} × {{ item.quantity }} ({{ item.variant_description }}) — {{ item.line_total_display }}
+{% for item in items %}- {{ item.name }} × {{ item.quantity }} ({{ item.variant_description }}) — {{ item.line_total_display }}{% if item.gift.is_gift %}
+  [Gift wrap: {{ item.gift.wrap }}{% if item.gift.recipient_name %} · To: {{ item.gift.recipient_name }}{% endif %}{% if item.gift.sender_name %} · From: {{ item.gift.sender_name }}{% endif %}{% if item.gift.message %} · "{{ item.gift.message }}"{% endif %}]{% endif %}
 {% endfor %}
 Subtotal: {{ subtotal_display }}
 Discount: {{ discount_display }}
 Shipping: {{ shipping_display }}
-Total: {{ total_display }}
+{% if gift %}Gift box & greeting card: {% if gift_fee %}{{ gift_fee_display }}{% else %}Free{% endif %}
+{% endif %}Total: {{ total_display }}
 
 DELIVERY ADDRESS
 {% for line in address_lines %}{{ line }}
 {% empty %}Address not available
 {% endfor %}
+{% if order_note %}
+Engraving / Gift note: {{ order_note }}
+{% endif %}
+{% if gift %}
+GIFT BOX & GREETING CARD
+Wrap: {{ gift.wrap }}
+{% if gift.recipient_name %}To: {{ gift.recipient_name }}
+{% endif %}{% if gift.sender_name %}From: {{ gift.sender_name }}
+{% endif %}{% if gift.message %}Message: "{{ gift.message }}"
+{% endif %}{% if gift.hide_price %}Price hidden on gift packing slip.
+{% endif %}{% endif %}
 
 Thank you for choosing Kalashwet.

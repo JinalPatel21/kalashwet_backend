@@ -110,7 +110,7 @@ def save_manufacturing_order(data, instance=None):
 
     customer = row.get("customer") if isinstance(row.get("customer"), dict) else {}
     workflow_keys = (
-        "factoryData", "stockData", "deliveryData", "shippingData", "invoiceId", "invoiceNumber",
+        "cadData", "factoryData", "stockData", "deliveryData", "shippingData", "invoiceId", "invoiceNumber",
         "factoryIssue", "factoryReceipt", "stockInward", "shipment", "deliveredAt", "goldSettlement",
     )
     workflow = dict(instance.workflow or {}) if instance else {}

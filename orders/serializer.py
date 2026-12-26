@@ -1,3 +1,4 @@
+from django.conf import settings
 from rest_framework import serializers
 from .models import JobCard, ManufacturingOrder, Order
 
@@ -8,9 +9,21 @@ class OrderSerializer(serializers.ModelSerializer):
     shipping = serializers.IntegerField()
     total = serializers.IntegerField()
     can_cancel = serializers.SerializerMethodField()
+    razorpay_order_id = serializers.SerializerMethodField()
+    razorpay_key_id = serializers.SerializerMethodField()
 
     def get_can_cancel(self, obj):
         return obj.status in (Order.Status.PENDING_PAYMENT, Order.Status.CONFIRMED) and not obj.razorpay_payment_id
+
+    def get_razorpay_order_id(self, obj):
+        if obj.status == Order.Status.PENDING_PAYMENT and obj.payment_method == 'razorpay':
+            return obj.razorpay_order_id
+        return ''
+
+    def get_razorpay_key_id(self, obj):
+        if obj.status == Order.Status.PENDING_PAYMENT and obj.payment_method == 'razorpay' and obj.razorpay_order_id:
+            return settings.RAZORPAY_KEY_ID
+        return ''
 
     class Meta:
         model = Order
@@ -18,6 +31,7 @@ class OrderSerializer(serializers.ModelSerializer):
             'id', 'number', 'status', 'source', 'status_history', 'created_at', 'updated_at', 'items',
             'subtotal', 'discount', 'coupon_code', 'shipping', 'total',
             'shipping_address', 'payment_method', 'can_cancel',
+            'razorpay_order_id', 'razorpay_key_id',
         ]
 
 

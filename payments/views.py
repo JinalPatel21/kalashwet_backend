@@ -16,16 +16,26 @@ logger = logging.getLogger(__name__)
 
 
 class RazorpayVerifyView(APIView):
-    """Browser callback after Razorpay Checkout succeeds."""
-    permission_classes = [IsAuthenticated]
+    """Browser callback after Razorpay Checkout succeeds (authenticated or guest order)."""
+    permission_classes = [AllowAny]
 
     def post(self, request):
+        from orders.views import verify_guest_order_token
+
         order_id = request.data.get('order_id')
         payment_id = request.data.get('razorpay_payment_id')
         razorpay_order_id = request.data.get('razorpay_order_id')
         signature = request.data.get('razorpay_signature')
+        guest_token = str(request.data.get('guest_token') or request.headers.get('X-Guest-Token') or '').strip()
 
-        order = Order.objects.filter(pk=order_id, user=request.user).first() if str(order_id or '').isdigit() else None
+        if not str(order_id or '').isdigit():
+            return Response({'detail': 'Order not found.'}, status=status.HTTP_404_NOT_FOUND)
+        if request.user and request.user.is_authenticated:
+            order = Order.objects.filter(pk=order_id, user=request.user).first()
+        elif verify_guest_order_token(guest_token, order_id):
+            order = Order.objects.filter(pk=order_id, user__isnull=True).first()
+        else:
+            return Response({'detail': 'Authentication credentials were not provided.'}, status=status.HTTP_401_UNAUTHORIZED)
         if not order:
             return Response({'detail': 'Order not found.'}, status=status.HTTP_404_NOT_FOUND)
         if not payment_id or not razorpay_order_id or razorpay_order_id != order.razorpay_order_id:

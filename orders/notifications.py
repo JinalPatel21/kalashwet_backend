@@ -32,19 +32,30 @@ def _email_context(order, intro):
         items.append(item)
 
     address = order.shipping_address or {}
+    customer_name = (
+        (getattr(order.user, 'name', '') if order.user_id else '')
+        or str(address.get('full_name') or '').strip()
+        or 'there'
+    )
     address_lines = [
         address.get('full_name'), address.get('line1'), address.get('line2'),
         ', '.join(str(part) for part in (address.get('city'), address.get('state')) if part),
         address.get('pincode'), address.get('phone'),
     ]
+    gift = address.get('gift') if isinstance(address.get('gift'), dict) and address['gift'].get('is_gift') else None
+    gift_fee = int(gift.get('fee') or 0) if gift else 0
     return {
         'order': order,
-        'customer_name': (getattr(order.user, 'name', '') if order.user_id else '') or 'there',
+        'customer_name': customer_name,
         'status_label': order.get_status_display(),
         'payment_label': order.payment_method.replace('_', ' ').title(),
         'intro': intro,
         'items': items,
         'address_lines': [str(line) for line in address_lines if line],
+        'order_note': str(address.get('note') or '').strip(),
+        'gift': gift,
+        'gift_fee': gift_fee,
+        'gift_fee_display': _rupees(gift_fee),
         'subtotal_display': _rupees(order.subtotal),
         'discount_display': _rupees(order.discount),
         'shipping_display': _rupees(order.shipping),
@@ -54,7 +65,11 @@ def _email_context(order, intro):
 
 def send_order_email(order, event='status'):
     """Send a branded receipt or order update without interrupting checkout."""
-    recipient = getattr(order.user, 'email', None) if order.user_id else None
+    recipient = (
+        getattr(order.user, 'email', None)
+        if order.user_id
+        else ((order.shipping_address or {}).get('email') or None)
+    )
     if not recipient:
         logger.info('Skipping order email for %s: customer has no email address.', order.number)
         return False

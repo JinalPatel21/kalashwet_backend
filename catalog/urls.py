@@ -1,7 +1,7 @@
 from django.urls import path
 from .views import (
     HomeView, CategoryListView, CollectionListView,
-    NewsletterSubscribeView, ProductListView, ProductDetailView, ProductReviewsView, ServiceabilityView
+    NewsletterSubscribeView, ProductListView, ProductDetailView, ProductReviewsView, ServiceabilityView, SitemapView,
 )
 
 urlpatterns = [
@@ -13,4 +13,5 @@ urlpatterns = [
     path('products/<slug:slug>/reviews/', ProductReviewsView.as_view(), name='product-reviews'),
     path('newsletter/', NewsletterSubscribeView.as_view(), name='newsletter-subscribe'),
     path('serviceability/', ServiceabilityView.as_view(), name='serviceability'),
+    path('sitemap.xml', SitemapView.as_view(), name='sitemap'),
 ]

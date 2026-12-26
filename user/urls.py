@@ -10,7 +10,9 @@ urlpatterns = [
     path('auth/otp/verify/', views.VerifyOtpView.as_view(), name='verify-otp'),
     path('auth/password/forgot/', views.ForgotPasswordView.as_view(), name='forgot-password'),
     path('auth/password/reset/', views.ResetPasswordView.as_view(), name='reset-password'),
+    path('auth/password/change/', views.ChangePasswordView.as_view(), name='change-password'),
     path('me/', views.MeView.as_view(), name='me'),
+    path('contact/', views.ContactInquiryView.as_view(), name='contact-inquiry'),
     path('staff-users/', views.StaffAccountCreateView.as_view(), name='staff-user-create'),
 
     # Customer addresses

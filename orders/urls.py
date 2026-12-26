@@ -7,6 +7,7 @@ from .views import (
     OrderDetailView,
     CartQuoteView,
     OrderListCreateView,
+    TrackOrderView,
     UploadImageView,
 )
 from .workshop_views import (
@@ -43,6 +44,7 @@ jobcards_urlpatterns = [
 urlpatterns = [
     path('cart/quote/', CartQuoteView.as_view(), name='cart-quote'),
     path('orders/', OrderListCreateView.as_view(), name='order-list-create'),
+    path('orders/track/', TrackOrderView.as_view(), name='order-track'),
     path('orders/<str:pk>/cancel/', CancelOrderView.as_view(), name='order-cancel'),
     path('orders/<str:pk>/', OrderDetailView.as_view(), name='order-detail'),
 ]

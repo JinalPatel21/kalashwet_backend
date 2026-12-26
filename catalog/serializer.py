@@ -141,11 +141,14 @@ class ProductSummarySerializer(serializers.ModelSerializer):
             # Filter in Python so the view's prefetch_related('variants') is used
             # (.filter() would run one query per product).
             request = self.context.get('request')
-            variants = listing_variants(obj, request.query_params if request else None)
+            params = request.query_params if request else None
+            diamond = (params.get('diamond') or '').strip() if params else ''
+            valid_diamond = diamond if diamond in dict(WEB_DIAMOND_TYPES) and product_diamond_type(obj) else None
+            variants = listing_variants(obj, params)
             cheapest = None
             lowest_price = float('inf')
             for v in variants:
-                price, mrp, _ = compute_variant_price(v)
+                price, mrp, _ = compute_variant_price(v, valid_diamond)
                 v._computed_price = price
                 v._computed_mrp = mrp
                 if price < lowest_price:

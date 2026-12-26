@@ -29,6 +29,36 @@ def get_rates_record():
     return record
 
 
+DEFAULT_GOLD_FACTORS = {
+    "22K": 0.92,
+    "18K": 0.76,
+    "14K": 0.59,
+    "10K": 0.42,
+    "9K": 0.38,
+}
+
+
+def rate_mode_of(record):
+    explicit = str((record.extra_rates or {}).get("rateMode") or "").lower()
+    if explicit in ("live", "manual"):
+        return explicit
+    return "manual" if (record.source == "manual" and float(record.gold_24k or 0) > 0) else "live"
+
+
+def gold_purity_factors(config=None):
+    factors = dict(DEFAULT_GOLD_FACTORS)
+    purities = ((config or {}).get("metal") or {}).get("purities", [])
+    for purity in purities:
+        key = str(purity.get("key") or "").strip().upper()
+        match = re.match(r"^(\d+)K$", key)
+        if not match or int(match.group(1)) == 24:
+            continue
+        factor = number(purity.get("factor")) or ((number(purity.get("purityPercentage")) or 0) / 100)
+        if factor and factor > 0:
+            factors[key] = round(float(factor), 4)
+    return factors
+
+
 def serialize_rates(record):
     provider_rates = dict(record.provider_rates or {})
     live_gold = number(provider_rates.get("liveGold24k"))
@@ -45,6 +75,7 @@ def serialize_rates(record):
         "naturalDiamondPerCarat": float(record.natural_diamond_per_carat),
         "source": record.source,
         "sourceRow": record.source_row,
+        "rateMode": rate_mode_of(record),
         "providerRates": provider_rates,
         "marketFeed": {
             "gold24k": live_gold if live_gold is not None else float(record.gold_24k),
@@ -110,21 +141,13 @@ def get_rates_dict():
 
 def purity_rates(gold, rates, config):
     result = {}
-    purities = (config.get("metal") or {}).get("purities", [])
-    if not purities:
-        purities = [
-            {"key": "22K", "factor": 0.916},
-            {"key": "18K", "factor": 0.75},
-            {"key": "14K", "factor": 0.585},
-            {"key": "10K", "factor": 0.417},
-        ]
-    for purity in purities:
-        match = re.match(r"^(\d+)K$", str(purity.get("key", "")), re.I)
+    factors = gold_purity_factors(config)
+    for key, factor in factors.items():
+        match = re.match(r"^(\d+)K$", key, re.I)
         if not match or int(match.group(1)) == 24:
             continue
         field = f"gold{match.group(1)}k"
-        manual = number(rates.get(field))
-        factor = number(purity.get("factor")) or (number(purity.get("purityPercentage")) or 0) / 100
+        manual = number((rates or {}).get(field))
         if manual and manual > 0:
             result[field] = manual
         elif factor > 0:
@@ -151,14 +174,33 @@ def _apply_purity_fields(record, computed):
 @transaction.atomic
 def update_manual_rates(body):
     record = get_rates_record()
+    wants_live = str(body.get("rateMode") or "").lower() == "live" or (
+        "gold24k" in body and body.get("gold24k") in ("", None)
+    )
+    if wants_live:
+        extra = dict(record.extra_rates or {})
+        extra["rateMode"] = "live"
+        record.extra_rates = extra
+        record.source = "moonstar-broadcast"
+        live_gold = number((record.provider_rates or {}).get("liveGold24k"))
+        if live_gold and live_gold > 0:
+            record.gold_24k = Decimal(str(live_gold))
+            computed = purity_rates(live_gold, {}, get_settings_data())
+            _apply_purity_fields(record, computed)
+            record.save()
+            sync_storefront_rates(record)
+        else:
+            record.save()
+        with _live_cache_lock:
+            _live_cache["payload"] = None
+        return serialize_rates(record)
+
     gold = number(body.get("gold24k"))
     if "gold24k" in body and body.get("gold24k") != "":
         if gold is None or gold <= 0:
             return None
         record.gold_24k = Decimal(str(gold))
         computed = purity_rates(gold, body, get_settings_data())
-        if number(body.get("gold9k")) and "gold9k" not in computed:
-            computed["gold9k"] = number(body.get("gold9k"))
         _apply_purity_fields(record, computed)
     for api_key, field_name in (
         ("silver", "silver"),
@@ -188,6 +230,9 @@ def update_manual_rates(body):
                 typed.pop(key, None)
         extra["silverRates"] = typed
         record.extra_rates = extra
+    extra = dict(record.extra_rates or {})
+    extra["rateMode"] = "manual"
+    record.extra_rates = extra
     record.source = "manual"
     record.save()
     sync_storefront_rates(record)
@@ -206,14 +251,17 @@ def save_live_rates(parsed):
     record.provider_rates = provider
     record.source_row = parsed["sourceRow"]
 
-    # Fluctuating feed is for reference display only; never overwrite user-entered/existing rates
-    if float(record.gold_24k or 0) <= 0:
+    # When in 'live' mode (or when no custom rate is set), live Moonstar 24K auto-calculates all gold purities.
+    # In 'manual' mode, live quotes stay reference-only and never overwrite the admin's custom rates.
+    if rate_mode_of(record) == "live" or float(record.gold_24k or 0) <= 0:
         record.gold_24k = Decimal(str(parsed["gold24k"]))
-        computed = purity_rates(parsed["gold24k"], serialize_rates(record), get_settings_data())
+        computed = purity_rates(parsed["gold24k"], {}, get_settings_data())
         _apply_purity_fields(record, computed)
-        if not record.source:
-            record.source = "moonstar-broadcast"
-    if float(record.silver or 0) <= 0 and parsed["silver"] is not None:
+        extra = dict(record.extra_rates or {})
+        extra["rateMode"] = "live"
+        record.extra_rates = extra
+        record.source = "moonstar-broadcast"
+    if (rate_mode_of(record) == "live" or float(record.silver or 0) <= 0) and parsed["silver"] is not None:
         record.silver = Decimal(str(parsed["silver"]))
 
     record.save()
@@ -300,10 +348,10 @@ def _live_feed_url():
     return urlunsplit((parts.scheme, parts.netloc, parts.path, urlencode(query), parts.fragment))
 
 
-def fetch_live_rates():
+def fetch_live_rates(force=False):
     with _live_cache_lock:
         now = datetime.now(timezone.utc).timestamp()
-        if _live_cache["payload"] and now - _live_cache["fetched_at"] < _LIVE_CACHE_SECONDS:
+        if not force and _live_cache["payload"] and now - _live_cache["fetched_at"] < _LIVE_CACHE_SECONDS:
             return _live_cache["payload"]
         response = requests.get(
             _live_feed_url(),

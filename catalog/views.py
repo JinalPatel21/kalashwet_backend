@@ -6,7 +6,7 @@ from rest_framework.exceptions import ValidationError
 from rest_framework.permissions import AllowAny
 from rest_framework.response import Response
 from rest_framework.views import APIView
-from pricing.services import compute_variant_price, WEB_HIDDEN_METALS
+from pricing.services import WEB_DIAMOND_TYPES, compute_variant_price, product_diamond_type, WEB_HIDDEN_METALS
 from . import image_opt as img
 from .image_opt import opt_url
 from .models import instagram_embed_url, BrandDifference, Category, Collection, DiamondCut, FeaturedProduct, FounderProfile, GiftGuide, HomeBanner, HomeBudget, HomeOccasion, HomePromise, HomeSection, InstagramPost, InstagramProfile, JewelleryVideo, LatestInsight, NavigationFeature, Product, Stone, StoreFAQ, Variant
@@ -195,7 +195,9 @@ def _display_price(product, params=None):
 
     cached = getattr(product, '_display_price', None)
     if cached is None:
-        cached = min((compute_variant_price(variant)[0] for variant in listing_variants(product, params)), default=0)
+        diamond = (params.get('diamond') or '').strip() if params else ''
+        valid_diamond = diamond if diamond in dict(WEB_DIAMOND_TYPES) and product_diamond_type(product) else None
+        cached = min((compute_variant_price(variant, valid_diamond)[0] for variant in listing_variants(product, params)), default=0)
         product._display_price = cached
     return cached
 
@@ -220,6 +222,8 @@ class ProductListView(generics.ListAPIView):
             base = base.filter(category__slug=params['category'])
         if params.get('collection'):
             base = base.filter(collection__slug=params['collection'])
+        if str(params.get('in_stock') or '').lower() in ('true', '1', 'yes'):
+            base = base.filter(variants__in_stock=True).exclude(variants__metal__in=WEB_HIDDEN_METALS).distinct()
         ids = base.values('id')
         gold = {'gold', 'rose_gold', 'white_gold'}
         # How many designs have each option (shown next to it in the sidebar).
@@ -239,7 +243,9 @@ class ProductListView(generics.ListAPIView):
         for product_id, shape in Stone.objects.filter(product_id__in=ids).values_list('product_id', 'shape'):
             for word in (shape or '').strip().lower().replace('-', ' ').split():
                 shape_products.setdefault(word, set()).add(product_id)
-        groups = {'metal': metal_products, 'purity': purity_products, 'gender': gender_products, 'shape': shape_products}
+        diamond_ids = set(base.filter(has_diamonds=True).values_list('id', flat=True))
+        diamond_products = {key: set(diamond_ids) for key, _ in WEB_DIAMOND_TYPES} if diamond_ids else {}
+        groups = {'metal': metal_products, 'purity': purity_products, 'gender': gender_products, 'shape': shape_products, 'diamond': diamond_products}
         result = {key: sorted(k for k in values if k) for key, values in groups.items()}
         result['counts'] = {key: {k: len(v) for k, v in values.items() if k} for key, values in groups.items()}
         return result
@@ -257,6 +263,9 @@ class ProductListView(generics.ListAPIView):
         collection_slug = params.get('collection')
         if collection_slug:
             qs = qs.filter(collection__slug=collection_slug)
+
+        if str(params.get('in_stock') or '').lower() in ('true', '1', 'yes'):
+            qs = qs.filter(variants__in_stock=True).exclude(variants__metal__in=WEB_HIDDEN_METALS).distinct()
 
         # Gender filter (comma separated, unisex matches all)
         gender = params.get('gender')
@@ -282,6 +291,13 @@ class ProductListView(generics.ListAPIView):
         if purity:
             purities = [p.strip() for p in purity.split(',') if p.strip()]
             qs = qs.filter(variants__purity__in=purities).distinct()
+
+        # Diamond type filter (natural, lab_grown, moissanite): matches diamond pieces
+        # and prices cards in that diamond type.
+        diamond = (params.get('diamond') or '').strip()
+        if diamond and diamond in dict(WEB_DIAMOND_TYPES):
+            from django.db.models import Q
+            qs = qs.filter(Q(has_diamonds=True) | Q(stones__carat__gt=0)).distinct()
 
         # Search filter
         # Diamond shape (from the home page "diamond cuts" strip): products with a stone of that shape.
@@ -492,3 +508,37 @@ class NewsletterSubscribeView(APIView):
             subscriber.save(update_fields=['is_active', 'updated_at'])
         # Same answer whether or not the email was already on the list.
         return Response({'detail': "Thank you! We'll email you about new launches."}, status=status.HTTP_201_CREATED)
+
+
+class SitemapView(APIView):
+    """GET /sitemap.xml — dynamic XML sitemap for storefront categories, collections and active products."""
+    permission_classes = [AllowAny]
+    authentication_classes = []
+
+    def get(self, request):
+        from django.conf import settings
+        from django.http import HttpResponse
+        from xml.sax.saxutils import escape
+
+        base_url = (getattr(settings, 'STOREFRONT_URL', '') or 'https://kalashwet.com').rstrip('/')
+        urls = [
+            f'{base_url}/',
+            f'{base_url}/jewellery',
+            f'{base_url}/gifts',
+            f'{base_url}/track-order',
+            f'{base_url}/size-guide',
+            f'{base_url}/gold-scheme',
+            f'{base_url}/about',
+            f'{base_url}/contact',
+            f'{base_url}/stores',
+        ]
+        for slug in Category.objects.values_list('slug', flat=True):
+            urls.append(f'{base_url}/jewellery/{slug}')
+        for slug in Collection.objects.values_list('slug', flat=True):
+            urls.append(f'{base_url}/collections/{slug}')
+        for slug in Product.objects.filter(is_active=True).values_list('slug', flat=True):
+            urls.append(f'{base_url}/product/{slug}')
+
+        body = ''.join(f'<url><loc>{escape(loc)}</loc></url>' for loc in urls)
+        xml = f'<?xml version="1.0" encoding="UTF-8"?><urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">{body}</urlset>'
+        return HttpResponse(xml, content_type='application/xml')
