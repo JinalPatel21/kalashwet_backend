@@ -696,6 +696,7 @@ def issue_diamonds(lot_ref, carats, pieces=0, *, reference_number="", note="", m
         lot.available_pieces -= pieces
     if lot.available_carats <= 0:
         lot.available_carats = _D("0")
+        lot.available_pieces = 0
         lot.status = "EXHAUSTED"
     lot.save(update_fields=["available_carats", "available_pieces", "status", "updated_at"])
     StockMovement.objects.create(category="diamonds", item_id=str(lot.pk), sku_or_lot=lot.lot_number,

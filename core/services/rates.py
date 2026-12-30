@@ -202,6 +202,15 @@ def update_manual_rates(body):
         record.gold_24k = Decimal(str(gold))
         computed = purity_rates(gold, body, get_settings_data())
         _apply_purity_fields(record, computed)
+    else:
+        direct_purities = {}
+        for k, v in (body or {}).items():
+            if re.match(r"^gold\d+k$", str(k), re.I) and str(k).lower() != "gold24k":
+                val = number(v)
+                if val is not None and val > 0:
+                    direct_purities[str(k).lower()] = val
+        if direct_purities:
+            _apply_purity_fields(record, direct_purities)
     for api_key, field_name in (
         ("silver", "silver"),
         ("moissanitePerCarat", "moissanite_per_carat"),

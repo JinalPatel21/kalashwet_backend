@@ -412,11 +412,11 @@ def update_settings(payload):
 
 @transaction.atomic
 def reset_settings_to_defaults():
-    """Restore factory default dynamic option lists while preserving Company/Tax identity."""
+    """Restore factory default dynamic option lists while preserving Company/Tax/Categories/Backup config."""
     record = get_settings_record()
     existing = deepcopy(record.data or {})
     reset_data = {}
-    for preserve_key in ("company", "tax", "integrations", "pricing", "access"):
+    for preserve_key in ("company", "tax", "integrations", "pricing", "access", "jewellery", "backupSchedule"):
         if existing.get(preserve_key):
             reset_data[preserve_key] = existing[preserve_key]
     reset_data = _apply_dynamic_defaults(reset_data)

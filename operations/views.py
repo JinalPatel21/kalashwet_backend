@@ -50,7 +50,10 @@ class OperationsView(ERPAPIView):
             return self.respond(res, f"Auto-reconciled {res['matchedCount']} bank line(s).")
 
         if self.action == "einvoice_register":
-            record = register_einvoice(invoice_id, request.data)
+            try:
+                record = register_einvoice(invoice_id, request.data)
+            except ValueError as exc:
+                return self.error(str(exc), status=400)
             if not record:
                 return self.error("Invoice not found", status=404)
             return self.respond(record, "E-Invoice registered")

@@ -1151,12 +1151,27 @@ def preview_einvoice(invoice_id):
     settings_data = get_settings_data()
     company = settings_data.get("company") or {}
     jewellery_hsn = str((settings_data.get("tax") or {}).get("hsnCode") or "")
+    seller_state = str(company.get("stateCode") or "24").strip() or "24"
+    meta = dict(invoice.metadata or {})
+    raw_pos = str(meta.get("placeOfSupply") or "").strip()
+    pos_code = raw_pos[:2] if len(raw_pos) >= 2 and raw_pos[:2].isdigit() else seller_state
+    buyer_gstin = (invoice.customer_gstin or "").strip().upper()
+    if len(buyer_gstin) >= 2 and buyer_gstin[:2].isdigit() and not raw_pos:
+        pos_code = buyer_gstin[:2]
+    inter_state = str(meta.get("supplyType") or "").upper() == "INTER_STATE" or (pos_code != seller_state)
     gst_amt = float(invoice.gst_amount or 0)
+    gst_rate = float(invoice.gst_rate) if invoice.gst_rate is not None else 3.0
     taxable = float(invoice.taxable_amount or 0)
     total = float(invoice.total_amount or 0)
+    if inter_state:
+        cgst_val, sgst_val, igst_val = 0.0, 0.0, round(gst_amt, 2)
+    else:
+        cgst_val = round(gst_amt / 2, 2)
+        sgst_val = round(gst_amt - cgst_val, 2)
+        igst_val = 0.0
     nic_payload = {
         "Version": "1.1",
-        "TranDtls": {"TaxSch": "GST", "SupTyp": "B2B" if (invoice.customer_gstin or "").strip() else "B2C"},
+        "TranDtls": {"TaxSch": "GST", "SupTyp": "B2B" if buyer_gstin else "B2C"},
         "DocDtls": {"Typ": "INV", "No": invoice.invoice_number, "Dt": invoice.invoice_date},
         "SellerDtls": {
             "Gstin": company.get("gstin") or "",
@@ -1164,12 +1179,12 @@ def preview_einvoice(invoice_id):
             "Addr1": company.get("address") or "",
             "Loc": company.get("city") or "",
             "Pin": int(company["postalCode"]) if str(company.get("postalCode", "")).isdigit() else 395003,
-            "Stcd": str(company.get("stateCode") or "24"),
+            "Stcd": seller_state,
         },
         "BuyerDtls": {
-            "Gstin": (invoice.customer_gstin or "").strip() or "URP",
+            "Gstin": buyer_gstin or "URP",
             "LglNm": invoice.customer_name or "Walk-in Client",
-            "Pos": str(company.get("stateCode") or "24"),
+            "Pos": pos_code,
         },
         "ItemList": [
             {
@@ -1179,15 +1194,15 @@ def preview_einvoice(invoice_id):
                 "Qty": float(it.get("netWeightGrams") or it.get("grossWeightGrams") or 1),
                 "Unit": "GMS",
                 "TotAmt": float(it.get("totalAmount") or it.get("amount") or taxable),
-                "GstRt": float(invoice.gst_rate or 3),
+                "GstRt": gst_rate,
             }
             for idx, it in enumerate((invoice.items or []), start=1)
         ],
         "ValDtls": {
             "AssVal": round(taxable, 2),
-            "CgstVal": round(gst_amt / 2, 2),
-            "SgstVal": round(gst_amt / 2, 2),
-            "IgstVal": 0.0,
+            "CgstVal": cgst_val,
+            "SgstVal": sgst_val,
+            "IgstVal": igst_val,
             "TotInvVal": round(total, 2),
         },
     }
@@ -1214,12 +1229,25 @@ def register_einvoice(invoice_id, payload):
     if not invoice:
         return None
     data = dict(payload or {})
+    existing = EInvoiceRecord.objects.active().filter(invoice=invoice).first()
+    if existing and existing.irn and not data.get("allowReplace"):
+        raise ValueError(f"E-Invoice is already registered (IRN: {existing.irn}).")
+
+    manual_irn = str(data.get("irn") or "").strip()
+    if not manual_irn:
+        if float(invoice.gst_amount or 0) <= 0:
+            raise ValueError("E-Invoice applies only to GST invoices with tax charged (not 0% GST or non-GST memos).")
+        if not str(invoice.customer_gstin or "").strip():
+            raise ValueError("Add the buyer's GSTIN before registering a B2B e-invoice (B2C retail bills do not need an IRN).")
+
     integrations = get_settings_data().get("integrations") or {}
     gsp_url = (integrations.get("gspApiUrl") or "").strip()
     gsp_client = (integrations.get("gspClientId") or "").strip()
 
     live_response = None
-    if not data.get("irn") and gsp_url and gsp_client:
+    if not manual_irn:
+        if not (gsp_url and gsp_client):
+            raise ValueError("GSP API credentials are not configured. Set them in Settings → Integrations or enter an official IRN manually.")
         import requests
         preview = preview_einvoice(invoice_id) or {}
         headers = {"client_id": gsp_client}
@@ -1227,14 +1255,17 @@ def register_einvoice(invoice_id, payload):
             headers["client_secret"] = integrations.get("gspClientSecret")
         try:
             resp = requests.post(gsp_url, json=preview.get("nicPayload", {}), headers=headers, timeout=10)
-            if resp.ok:
-                live_response = resp.json() if resp.content else {}
-        except Exception:
-            live_response = None
+            resp.raise_for_status()
+            live_response = resp.json() if resp.content else {}
+        except Exception as exc:
+            raise ValueError(f"Could not register e-invoice with GSP: {exc}") from exc
+        if not (live_response or {}).get("Irn"):
+            raise ValueError("GSP response did not include an IRN.")
 
-    irn = data.get("irn") or (live_response or {}).get("Irn") or f"IRN-{invoice.invoice_number}-{make_code('GST')[-6:]}"
-    ack_no = data.get("ackNo") or data.get("ack_no") or str((live_response or {}).get("AckNo") or make_code("ACK"))
-    ack_date = data.get("ackDate") or data.get("ack_date") or (live_response or {}).get("AckDt") or now_iso()
+    irn = manual_irn or str(live_response.get("Irn")).strip()
+    ack_no = str(data.get("ackNo") or data.get("ack_no") or (live_response or {}).get("AckNo") or "")
+    ack_date = str(data.get("ackDate") or data.get("ack_date") or (live_response or {}).get("AckDt") or now_iso())
+    source = "GSP_LIVE" if live_response else "MANUAL"
 
     record, _ = EInvoiceRecord.objects.update_or_create(
         invoice=invoice,
@@ -1254,7 +1285,7 @@ def register_einvoice(invoice_id, payload):
         "ackNo": ack_no,
         "ackDate": ack_date,
         "status": "REGISTERED",
-        "source": "GSP_LIVE" if live_response else "MANUAL_OR_LOCAL",
+        "source": source,
     }
     invoice.metadata = meta
     invoice.save(update_fields=["metadata", "updated_at"])
