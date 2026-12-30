@@ -12,3 +12,7 @@ static_cdn/
 logs/
 celerybeat-schedule.*
 private_backups/
+
+# PyInstaller (kalashwet-server.exe for the desktop installer)
+/build/
+/dist/

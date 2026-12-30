@@ -1,4 +1,5 @@
 """URL configuration for kalashwet_backend project."""
+import os
 from django.conf import settings
 from django.conf.urls.static import static
 from django.contrib import admin
@@ -61,12 +62,16 @@ urlpatterns = [
     re_path(r'^v1/crm/?', include(('crm.urls', 'erp-crm'))),
 ]
 
-if settings.DEBUG:
-    urlpatterns += static(settings.STATIC_URL, document_root=settings.STATIC_ROOT)
+# The installed desktop app runs without DEBUG but has no web server in front
+# of Django, so it turns on SERVE_MEDIA to have Django serve the photos itself.
+_serve_media = settings.DEBUG or os.environ.get('SERVE_MEDIA', '').strip().lower() in ('1', 'true', 'yes')
+if _serve_media:
     # Media with Range support so product videos start playing straight away.
     from catalog.media_views import serve_media
 
     urlpatterns += [
         re_path(r'^%s(?P<path>.*)$' % settings.MEDIA_URL.lstrip('/'), serve_media, {'document_root': settings.MEDIA_ROOT}),
     ]
+if settings.DEBUG:
+    urlpatterns += static(settings.STATIC_URL, document_root=settings.STATIC_ROOT)
     urlpatterns += [path('__debug__/', include('debug_toolbar.urls'))]

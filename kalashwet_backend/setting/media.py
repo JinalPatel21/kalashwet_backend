@@ -31,7 +31,8 @@ else:
 
     STATICFILES_DIRS = [Path(BASE_DIR / 'static')] if Path(BASE_DIR / 'static').is_dir() else []
     STATIC_ROOT = Path(BASE_DIR, 'static_cdn')
-    MEDIA_ROOT = Path(BASE_DIR, 'media_cdn')
+    # The installed desktop app keeps photos outside the program folder (MEDIA_ROOT in its settings file).
+    MEDIA_ROOT = Path(os.environ.get('MEDIA_ROOT') or Path(BASE_DIR, 'media_cdn'))
     STORAGES = {
         'default': {'BACKEND': 'django.core.files.storage.FileSystemStorage'},
         'staticfiles': {'BACKEND': 'django.contrib.staticfiles.storage.StaticFilesStorage'},
