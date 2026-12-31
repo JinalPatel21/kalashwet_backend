@@ -58,7 +58,17 @@ def item_total(item):
         return dec(item.get("totalAmount", item.get("amount")))
     net = dec(item.get("netWeightGrams"))
     gold = paise(net * dec(item.get("goldRatePerGram")))
-    diamond = paise(dec(item.get("diamondCarats")) * dec(item.get("diamondRatePerCarat")))
+    breakdown = item.get("diamondBreakdown")
+    if isinstance(breakdown, list) and len(breakdown) > 0:
+        diamond = Decimal("0")
+        for row in breakdown:
+            if not isinstance(row, dict):
+                continue
+            r_wt = dec(row.get("carats") or row.get("wt") or row.get("weightCts"))
+            r_rate = dec(row.get("rate") if row.get("rate") not in (None, "") else (row.get("ratePerCarat") if row.get("ratePerCarat") not in (None, "") else item.get("diamondRatePerCarat")))
+            diamond += paise(r_wt * r_rate)
+    else:
+        diamond = paise(dec(item.get("diamondCarats")) * dec(item.get("diamondRatePerCarat")))
     making_type = str(item.get("makingType") or "PER_GRAM").upper()
     if _has(item, "makingCharges"):
         making = dec(item.get("makingCharges"))
@@ -67,7 +77,11 @@ def item_total(item):
     elif making_type == "PERCENT":
         making = paise(gold * dec(item.get("makingValue")) / 100)
     else:
-        making = paise(net * dec(item.get("makingRatePerGram")))
+        from core.metals import metal_of_purity
+        is_silver = metal_of_purity(item.get("goldPurity")) == "SILVER"
+        gross = dec(item.get("grossWeightGrams"))
+        labour_wt = gross if (is_silver and gross > 0) else net
+        making = paise(labour_wt * dec(item.get("makingRatePerGram")))
     return gold + diamond + making
 
 

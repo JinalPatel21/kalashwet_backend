@@ -233,14 +233,14 @@ def _check_split_total(rows, expected):
             "Make the rows add up to the amount paid.")})
 
 
-def post_split_receipts(invoice, rows, received_now, entry_date=None):
+def post_split_receipts(invoice, rows, received_now, entry_date=None, partner_id=""):
     """At billing: one receipt per mode; the rows must add up to the money received now."""
     _check_split_total(rows, received_now)
     for row in rows:
-        post_receipt(invoice, row["amount"], mode=row["mode"], entry_date=entry_date, note=row["reference"])
+        post_receipt(invoice, row["amount"], mode=row["mode"], entry_date=entry_date, note=row["reference"], partner_id=partner_id)
 
 
-def sync_split_receipts(invoice, rows, paid_change):
+def sync_split_receipts(invoice, rows, paid_change, partner_id=""):
     """Bill edited in split mode: book only what changed for each mode."""
     booked = received_by_mode(invoice)
     target = {r["mode"].lower(): r for r in rows}
@@ -258,7 +258,8 @@ def sync_split_receipts(invoice, rows, paid_change):
             f"changed by ₹{_dec(paid_change):,.2f}. Make the rows add up to the amount paid.")})
     for mode, amount, reference in diffs:
         post_receipt(invoice, amount, mode=mode,
-                     note=("Payment collected later" if amount > 0 else "Correction") + (f" ({reference})" if reference else ""))
+                     note=("Payment collected later" if amount > 0 else "Correction") + (f" ({reference})" if reference else ""),
+                     partner_id=partner_id)
 
 
 def add_to_splits(meta, mode, amount):
@@ -274,7 +275,41 @@ def add_to_splits(meta, mode, amount):
     return splits_for_storage([r for r in rows if r["amount"] > 0])
 
 
-def post_receipt(invoice, amount, mode=None, entry_date=None, note=""):
+def _sync_receipt_partner(invoice, entry, amount, mode, partner_id=""):
+    """Mirror a bill payment/refund into PartnerTransaction when a Partner handled it."""
+    raw_pid = str(partner_id or "").strip()
+    if not raw_pid:
+        return "", ""
+    from accounting.models import PartnerTransaction
+    from orders.utils import _resolve_partner_name
+
+    pid, pname = _resolve_partner_name(raw_pid)
+    if not pid:
+        return "", ""
+    received = amount > 0
+    PartnerTransaction.objects.create(
+        partner_id=pid,
+        partner_name=pname,
+        tx_type="PERSONAL_COLLECTION" if received else "POCKET_EXPENSE",
+        amount=abs(amount),
+        tx_date=entry.entry_date,
+        status="HELD",
+        description=(
+            f"Bill {invoice.invoice_number} payment ({invoice.customer_name or 'Customer'})"
+            if received
+            else f"Bill {invoice.invoice_number} refund/adjustment ({invoice.customer_name or 'Customer'})"
+        )[:300],
+        extra={
+            "invoiceId": str(invoice.pk),
+            "invoiceNumber": invoice.invoice_number,
+            "ledgerEntryId": str(entry.pk),
+            "paymentMode": mode,
+        },
+    )
+    return pid, pname
+
+
+def post_receipt(invoice, amount, mode=None, entry_date=None, note="", partner_id=""):
     """Record money received (amount > 0) or given back / corrected (amount < 0) on a bill."""
     from core.base import make_code
     from karigar.models import PartyLedgerEntry
@@ -285,6 +320,8 @@ def post_receipt(invoice, amount, mode=None, entry_date=None, note=""):
     received = amount > 0
     mode = mode or payment_mode(invoice)
     when = entry_date or date.today().isoformat()
+    resolved_pid_in = str(partner_id if partner_id not in (None, "") else ((invoice.metadata or {}).get("partnerId") or "")).strip()
+    extra = {"invoiceId": str(invoice.pk), "invoiceNumber": invoice.invoice_number}
     entry = PartyLedgerEntry.objects.create(
         voucher_no=make_code("RCPT"),
         entry_date=when,
@@ -297,11 +334,16 @@ def post_receipt(invoice, amount, mode=None, entry_date=None, note=""):
         description=(f"Received on bill {invoice.invoice_number}" if received
                      else f"Correction on bill {invoice.invoice_number} (payment reduced)"),
         notes=note,
-        extra={"invoiceId": str(invoice.pk), "invoiceNumber": invoice.invoice_number},
+        extra=extra,
     )
+    pid, pname = _sync_receipt_partner(invoice, entry, amount, mode, partner_id=resolved_pid_in)
+    if pid:
+        entry.extra = {**extra, "partnerId": pid, "partnerName": pname}
+        entry.save(update_fields=["extra", "updated_at"])
     invoice.payments = list(invoice.payments or []) + [{
         "id": entry.voucher_no, "date": when, "amount": float(amount), "mode": mode,
         "ledgerEntryId": str(entry.pk), "note": note,
+        **({"partnerId": pid, "partnerName": pname} if pid else {}),
     }]
     invoice.save(update_fields=["payments", "updated_at"])
     return entry
@@ -315,12 +357,14 @@ def receipts_for(invoice):
 
 
 def remove_receipts(invoice):
-    """A deleted bill takes its receipts (and any refunds) out of the cashbook too."""
+    """A deleted bill takes its receipts (and any refunds / partner entries) out of the cashbook too."""
+    from accounting.models import PartnerTransaction
     from karigar.models import PartyLedgerEntry
 
     for entry in PartyLedgerEntry.objects.active().filter(extra__invoiceId=str(invoice.pk)):
         entry.is_active = False
         entry.save(update_fields=["is_active", "updated_at"])
+    PartnerTransaction.objects.active().filter(extra__invoiceId=str(invoice.pk)).update(is_active=False)
 
 
 def _zero_rate_pure_gold_summary(invoice):

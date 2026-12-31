@@ -289,6 +289,16 @@ class RozmelEntrySerializer(serializers.Serializer):
         is_credit = entry_type == "AAVAK"
         pay_mode = raw.get("paymentMode") or "Cash"
         bank_acc = "" if "cash" in str(pay_mode).lower() else str(raw.get("bankAccount") or "").strip()
+        extra_dict = {}
+        if bank_acc:
+            extra_dict["bankAccount"] = bank_acc
+        raw_partner = raw.get("partnerId")
+        if raw_partner is not None and str(raw_partner).strip():
+            from orders.utils import _resolve_partner_name
+            pid, pname = _resolve_partner_name(raw_partner)
+            if pid:
+                extra_dict["partnerId"] = pid
+                extra_dict["partnerName"] = pname
         return {
             "voucher_no": raw.get("voucherNo") or make_code("ROZ"),
             "entry_date": raw.get("date") or date.today().isoformat(),
@@ -300,7 +310,7 @@ class RozmelEntrySerializer(serializers.Serializer):
             "payment_mode": pay_mode,
             "description": raw.get("description") or "Rozmel entry",
             "notes": raw.get("notes") or "",
-            "extra": {"bankAccount": bank_acc} if bank_acc else {},
+            "extra": extra_dict,
         }
 
 

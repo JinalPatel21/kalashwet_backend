@@ -345,21 +345,28 @@ class TaxInvoiceSerializer(serializers.ModelSerializer):
         meta["receivedAtBilling"] = float(cash_now)
         invoice.metadata = meta
         invoice.save(update_fields=["metadata", "updated_at"])
+        partner_id = str(meta.get("partnerId") or meta.get("paymentPartnerId") or "").strip()
         if posting.is_split(meta):
             rows = posting.clean_splits(meta.get("paymentSplits"))
-            posting.post_split_receipts(invoice, rows, cash_now, entry_date=invoice.invoice_date or None)
+            posting.post_split_receipts(invoice, rows, cash_now, entry_date=invoice.invoice_date or None, partner_id=partner_id)
         else:
-            posting.post_receipt(invoice, cash_now, entry_date=invoice.invoice_date or None)
+            posting.post_receipt(invoice, cash_now, entry_date=invoice.invoice_date or None, partner_id=partner_id)
         posting.sync_pure_gold_due(invoice)
 
     def update(self, instance, validated_data):
         from billing import lifecycle
 
-        # A GST bill's number is fixed once issued (the series must have no gaps or changes).
         old_no = instance.invoice_number
-        new_no = str(validated_data.pop("invoice_number", "") or "").strip()
-        if new_no and new_no.upper() != str(old_no or "").upper():
-            raise serializers.ValidationError({"invoiceNumber": f"Bill number {old_no} can't be changed once the bill is saved."})
+        if "invoice_number" in validated_data:
+            new_no = str(validated_data.get("invoice_number") or "").strip().upper()
+            if not new_no:
+                validated_data.pop("invoice_number", None)
+            elif new_no != str(old_no or "").upper():
+                if TaxInvoice.objects.active().filter(invoice_number__iexact=new_no).exclude(pk=instance.pk).exists():
+                    raise serializers.ValidationError({"invoiceNumber": f"Bill number {new_no} is already used by another bill."})
+                validated_data["invoice_number"] = new_no
+            else:
+                validated_data["invoice_number"] = new_no
         lifecycle.check_update_allowed(instance, validated_data)
         from billing import posting
 
@@ -406,6 +413,12 @@ class TaxInvoiceSerializer(serializers.ModelSerializer):
                         wf["invoiceNumber"] = invoice.invoice_number
                         ord_obj.workflow = wf
                         ord_obj.save(update_fields=["workflow", "updated_at"])
+                from karigar.models import PartyLedgerEntry
+                for entry in PartyLedgerEntry.objects.filter(voucher_no=old_no):
+                    entry.voucher_no = invoice.invoice_number
+                    if isinstance(entry.description, str) and old_no in entry.description:
+                        entry.description = entry.description.replace(old_no, invoice.invoice_number)
+                    entry.save(update_fields=["voucher_no", "description", "updated_at"])
                 if "items" not in validated_data:
                     # Backfill invoiceNumber on linked delivered order stock items if previously empty.
                     posting.sync_sold_stock(invoice)
@@ -413,18 +426,25 @@ class TaxInvoiceSerializer(serializers.ModelSerializer):
                 posting.sync_sold_stock(invoice)
             posting.sync_pure_gold_due(invoice)
             change = Decimal(str(invoice.paid_amount or 0)) - old_paid
+            tx_partner_id = str(
+                incoming.get("paymentPartnerId")
+                if "paymentPartnerId" in incoming
+                else (incoming.get("partnerId") if "partnerId" in incoming else (invoice.metadata or {}).get("partnerId") or "")
+            ).strip()
             if split_edit:
                 # Book only what changed for each mode (and check the rows add up).
-                posting.sync_split_receipts(invoice, split_rows, change)
+                posting.sync_split_receipts(invoice, split_rows, change, partner_id=tx_partner_id)
             elif change and was_split:
                 posting.post_receipt(invoice, change, mode=single_mode,
-                                     note="Payment collected later" if change > 0 else "")
+                                     note="Payment collected later" if change > 0 else "",
+                                     partner_id=tx_partner_id)
                 invoice.metadata = {**(invoice.metadata or {}),
                                     "paymentSplits": posting.add_to_splits(invoice.metadata or {}, single_mode, change)}
                 invoice.save(update_fields=["metadata", "updated_at"])
             elif change:
                 posting.post_receipt(invoice, change, mode=posting.payment_mode(invoice),
-                                     note="Payment collected later" if change > 0 else "")
+                                     note="Payment collected later" if change > 0 else "",
+                                     partner_id=tx_partner_id)
         return invoice
 
     def to_representation(self, instance):

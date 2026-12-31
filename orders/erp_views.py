@@ -464,6 +464,19 @@ class ERPOrdersView(ERPAPIView):
         valuation = _finite(body.get("valuation") or instance.total_amount or item_info.get("totalAmount") or 0)
         order_image = meta.get("image") or meta.get("referenceImage") or item_info.get("image") or ""
         dia_pcs = int(_finite(factory_data.get("diamondPieces") or item_info.get("diamondPieces") or meta_specs.get("diamondPieces") or 0))
+        cad_data = dict(workflow.get("cadData") or {})
+        src_dia_rows = factory_data.get("diamondItems") or cad_data.get("diamondBreakdown") or []
+        row_dia_types = [
+            str(d.get("diamondType") or d.get("stoneType") or "").strip()
+            for d in src_dia_rows
+            if isinstance(d, dict) and str(d.get("diamondType") or d.get("stoneType") or "").strip()
+            and str(d.get("diamondType") or d.get("stoneType") or "").strip().lower() != "diamond"
+        ]
+        resolved_stock_dia_type = (
+            row_dia_types[0]
+            if row_dia_types
+            else (meta_specs.get("stonePreference") or "Diamond")
+        )
         stock = JewelleryStock.objects.create(
             sku=body.get("sku") or make_code("JWL"),
             tag_number=body.get("tagNumber") or make_code("TAG"),
@@ -492,7 +505,8 @@ class ERPOrdersView(ERPAPIView):
                 "goldValue": float(item_info.get("goldValue") or 0),
                 "diamondValue": float(item_info.get("diamondValue") or 0),
                 "makingCharges": float(item_info.get("makingCharges") or 0),
-                "diamondType": meta_specs.get("stonePreference") or "Diamond",
+                "diamondType": resolved_stock_dia_type,
+                **({"diamondBreakdown": src_dia_rows} if src_dia_rows else {}),
             },
         )
         StockMovement.objects.create(
@@ -834,10 +848,19 @@ class ERPOrdersView(ERPAPIView):
             }
             labour = _finite(body.get("goldMakingCharges") or 0) + _finite(body.get("diamondSettingCharges") or 0) + _finite(body.get("hallmarkFee") or 0)
             if ret_wt > 0 or scrap_wt > 0 or unused_wt > 0 or ret_dia_cts > 0 or unused_dia_cts > 0 or labour > 0:
-                ledger_total_wt = round(ret_wt + scrap_wt + unused_wt, 3) if same_purity else round(total_back_fine_wt * 100.0 / effective_issued_pct, 3)
-                ledger_finished_wt = round(ret_wt, 3) if same_purity else round(ret_fine_wt * 100.0 / effective_issued_pct, 3)
-                ledger_scrap_wt = round(scrap_wt, 3) if same_purity else round(scrap_fine_wt * 100.0 / effective_issued_pct, 3)
-                ledger_unused_wt = unused_wt if same_purity else round(unused_fine_wt * 100.0 / effective_issued_pct, 3)
+                ledger_metal = metal_of_purity(order_purity_label or instance.purity or "18K")
+                ret_gross_wt = max(0.0, _finite(body.get("returnedGrossWeight") or 0))
+                if ledger_metal == "SILVER" and ret_gross_wt > 0:
+                    # Silver ledger settles on Gross Weight
+                    ledger_finished_wt = round(ret_gross_wt, 3)
+                    ledger_scrap_wt = round(scrap_wt, 3)
+                    ledger_unused_wt = round(unused_wt, 3)
+                    ledger_total_wt = round(ledger_finished_wt + ledger_scrap_wt + ledger_unused_wt, 3)
+                else:
+                    ledger_total_wt = round(ret_wt + scrap_wt + unused_wt, 3) if same_purity else round(total_back_fine_wt * 100.0 / effective_issued_pct, 3)
+                    ledger_finished_wt = round(ret_wt, 3) if same_purity else round(ret_fine_wt * 100.0 / effective_issued_pct, 3)
+                    ledger_scrap_wt = round(scrap_wt, 3) if same_purity else round(scrap_fine_wt * 100.0 / effective_issued_pct, 3)
+                    ledger_unused_wt = unused_wt if same_purity else round(unused_fine_wt * 100.0 / effective_issued_pct, 3)
                 PartyLedgerEntry.objects.create(
                     voucher_no=make_code("KAR-RET"),
                     party_id=int(karigar_id) if karigar_id.isdigit() else None,
@@ -848,7 +871,7 @@ class ERPOrdersView(ERPAPIView):
                     transaction_type="CREDIT",
                     gold_weight_grams=Decimal(str(ledger_total_wt)),
                     gold_purity=order_purity_label or "18K",
-                    metal=metal_of_purity(order_purity_label or instance.purity or "18K"),
+                    metal=ledger_metal,
                     finished_weight_grams=Decimal(str(ledger_finished_wt)),
                     scrap_weight_grams=Decimal(str(ledger_scrap_wt)),
                     gold_loss_grams=Decimal(str(loss_wt)),
@@ -857,6 +880,7 @@ class ERPOrdersView(ERPAPIView):
                     extra={
                         "unusedGoldGrams": ledger_unused_wt,
                         "rawFinishedGrams": round(ret_wt, 3),
+                        **({"rawGrossGrams": round(ret_gross_wt, 3), "silverBasis": "GROSS"} if ledger_metal == "SILVER" and ret_gross_wt > 0 else {}),
                         "rawScrapGrams": round(scrap_wt, 3),
                         "rawUnusedGrams": round(unused_wt, 3),
                         "finishedPurity": returned_purity_label,

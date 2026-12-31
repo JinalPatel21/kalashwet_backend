@@ -383,6 +383,7 @@ def collect_payment(data):
         raise serializers.ValidationError({"amount": "Enter the amount received."})
     mode = str(data.get("paymentMode") or "Cash").strip() or "Cash"
     reference = str(data.get("reference") or "").strip()
+    raw_partner_id = str(data.get("partnerId") or "").strip()
 
     if raw_id.startswith("order-") and raw_id[6:].isdigit():
         ord_obj = ManufacturingOrder.objects.active().filter(pk=int(raw_id[6:])).first()
@@ -392,20 +393,33 @@ def collect_payment(data):
         if amount > due + Decimal("0.5"):
             raise serializers.ValidationError({"amount": f"Only Rs.{due:,.2f} is due on {ord_obj.order_number}."})
         with transaction.atomic():
+            from orders.utils import _resolve_partner_name
+            pid, pname = _resolve_partner_name(raw_partner_id) if raw_partner_id else ("", "")
             ord_obj = ManufacturingOrder.objects.select_for_update().get(pk=ord_obj.pk)
             payments = list(ord_obj.payments or [])
             payments.append({"id": make_code("pay"), "amount": float(amount), "date": date.today().isoformat(),
-                             "mode": mode, "reference": reference})
+                             "mode": mode, "reference": reference,
+                             **({"partnerId": pid, "partnerName": pname} if pid else {})})
             ord_obj.payments = payments
             ord_obj.paid_amount = Decimal(str(ord_obj.paid_amount or 0)) + amount
             ord_obj.balance_due = max(Decimal("0.00"), Decimal(str(ord_obj.total_amount or 0)) - ord_obj.paid_amount - Decimal(str(ord_obj.old_gold_adjustment or 0)))
             ord_obj.save(update_fields=["payments", "paid_amount", "balance_due", "updated_at"])
-            PartyLedgerEntry.objects.create(
+            led = PartyLedgerEntry.objects.create(
                 voucher_no=make_code("LED"), entry_date=date.today().isoformat(), transaction_type="CREDIT",
                 amount=amount, category="ORDER_PAYMENT", party_name=ord_obj.customer_name or "Customer",
                 party_type="CUSTOMER", description=f"Payment collected for {ord_obj.order_number}",
                 order_id=str(ord_obj.pk), payment_mode=mode, notes=reference,
+                extra={"partnerId": pid, "partnerName": pname} if pid else {},
             )
+            if pid:
+                from accounting.models import PartnerTransaction
+                PartnerTransaction.objects.create(
+                    partner_id=pid, partner_name=pname, tx_type="PERSONAL_COLLECTION",
+                    amount=amount, tx_date=date.today().isoformat(), status="HELD",
+                    description=f"Due collected for {ord_obj.order_number} ({ord_obj.customer_name or 'Customer'})"[:300],
+                    extra={"orderId": str(ord_obj.pk), "orderNumber": ord_obj.order_number,
+                           "ledgerEntryId": str(led.pk), "paymentMode": mode},
+                )
         return {"invoiceNumber": ord_obj.order_number, "received": float(amount),
                 "due": float(ord_obj.balance_due), "paymentStatus": "PAID" if ord_obj.balance_due <= Decimal("0.5") else "PARTIAL"}
 
@@ -415,7 +429,11 @@ def collect_payment(data):
     due = amount_due(invoice)
     if amount > due + Decimal("0.5"):
         raise serializers.ValidationError({"amount": f"Only Rs.{due:,.2f} is due on {invoice.invoice_number}."})
-    payload = {"advancePaid": float(Decimal(str(invoice.paid_amount or 0)) + amount), "paymentMode": mode}
+    payload = {
+        "advancePaid": float(Decimal(str(invoice.paid_amount or 0)) + amount),
+        "paymentMode": mode,
+        "paymentPartnerId": raw_partner_id,
+    }
     reference = str(data.get("reference") or "").strip()
     if reference:
         payload["lastPaymentReference"] = reference

@@ -24,6 +24,53 @@ from karigar.serializers import PartyLedgerEntrySerializer
 from karigar.services.upad import remove_upad_ledger, sync_upad_ledger
 
 
+def _sync_rozmel_partner(entry):
+    """Sync ROZMEL_AAVAK / ROZMEL_JAVAK into PartnerTransaction when a Partner handled it."""
+    extra = dict(entry.extra or {})
+    partner_id = str(extra.get("partnerId") or "").strip() if entry.is_active else ""
+    partner_name = str(extra.get("partnerName") or partner_id).strip()
+    existing = list(PartnerTransaction.objects.active().filter(extra__rozmelId=str(entry.pk)))
+    if not partner_id or float(entry.amount or 0) <= 0:
+        for ptx in existing:
+            ptx.is_active = False
+            ptx.save(update_fields=["is_active", "updated_at"])
+        return
+    for extra_ptx in existing[1:]:
+        extra_ptx.is_active = False
+        extra_ptx.save(update_fields=["is_active", "updated_at"])
+    is_aavak = entry.category == "ROZMEL_AAVAK" or entry.transaction_type == "CREDIT"
+    tx_type = "PERSONAL_COLLECTION" if is_aavak else "POCKET_EXPENSE"
+    prefix = "Cash In" if is_aavak else "Cash Out"
+    desc = f"{prefix} ({entry.party_name or 'Cashbook'}): {entry.description or entry.voucher_no}"
+    ptx_extra = {
+        "rozmelId": str(entry.pk),
+        "voucherNo": entry.voucher_no,
+        "paymentMode": entry.payment_mode or "Cash",
+        "bankAccount": "" if "cash" in str(entry.payment_mode or "").lower() else str(extra.get("bankAccount") or ""),
+    }
+    if not existing:
+        PartnerTransaction.objects.create(
+            partner_id=partner_id,
+            partner_name=partner_name,
+            tx_type=tx_type,
+            amount=entry.amount,
+            tx_date=entry.entry_date,
+            status="HELD",
+            description=desc[:300],
+            extra=ptx_extra,
+        )
+    else:
+        ptx = existing[0]
+        ptx.partner_id = partner_id
+        ptx.partner_name = partner_name
+        ptx.tx_type = tx_type
+        ptx.amount = entry.amount
+        ptx.tx_date = entry.entry_date
+        ptx.description = desc[:300]
+        ptx.extra = {**(ptx.extra or {}), **ptx_extra}
+        ptx.save()
+
+
 def _sync_expense_partner(expense):
     """Sync POCKET_EXPENSE in PartnerTransaction when a company expense is paid by a Partner."""
     extra = dict(expense.extra or {})
@@ -323,10 +370,12 @@ class RozmelEntryView(ERPListCreateAPIView):
         rows = self.get_serializer(self.get_queryset(), many=True).data
         return Response({"success": True, "count": len(rows), "data": rows})
 
+    @transaction.atomic
     def create(self, request, *args, **kwargs):
         entry_serializer = RozmelEntrySerializer(data=request.data)
         entry_serializer.is_valid(raise_exception=True)
         entry = PartyLedgerEntry.objects.create(**entry_serializer.validated_data)
+        _sync_rozmel_partner(entry)
         return self.respond(self.get_serializer(entry).data, "Rozmel voucher recorded.", 201)
 
 
@@ -461,12 +510,17 @@ class RozmelEntryDetailView(ERPRetrieveUpdateDestroyAPIView):
             entry_serializer.is_valid(raise_exception=True)
             for k, v in entry_serializer.validated_data.items():
                 if k == "extra":
-                    instance.extra = {**(instance.extra or {}), **(v or {})}
+                    merged_extra = {**(instance.extra or {}), **(v or {})}
                     if "cash" in str(raw.get("paymentMode") or "").lower():
-                        instance.extra["bankAccount"] = ""
+                        merged_extra["bankAccount"] = ""
+                    if "partnerId" in raw and not str(raw.get("partnerId") or "").strip():
+                        merged_extra.pop("partnerId", None)
+                        merged_extra.pop("partnerName", None)
+                    instance.extra = merged_extra
                 elif k != "voucher_no":
                     setattr(instance, k, v)
             instance.save()
+            _sync_rozmel_partner(instance)
             return self.respond(self.get_serializer(instance).data, "Rozmel entry updated.")
 
         try:
@@ -512,6 +566,8 @@ class RozmelEntryDetailView(ERPRetrieveUpdateDestroyAPIView):
 
         instance.is_active = False
         instance.save(update_fields=["is_active", "updated_at"])
+        if instance.category in ("ROZMEL_AAVAK", "ROZMEL_JAVAK"):
+            _sync_rozmel_partner(instance)
         if instance.category == "UPAD_DRAWINGS" and instance.voucher_no:
             UpadEntry.objects.active().filter(voucher_no=instance.voucher_no).update(is_active=False)
         if instance.order_id and instance.category in ("ORDER_ADVANCE", "ORDER_PAYMENT"):

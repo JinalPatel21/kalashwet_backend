@@ -406,14 +406,17 @@ def build_invoice_items_from_order(instance, taxable_total=0.0):
         gold_val = _num(it.get("goldValue")) or round(net_wt * gold_rate, 2)  # keep paise
 
         dia_items = factory_data.get("diamondItems") if idx == 0 else None
+        cad_dia_items = ((workflow.get("cadData") or {}).get("diamondBreakdown") if isinstance(workflow.get("cadData"), dict) else None) if idx == 0 else None
         dia_breakdown = list(it.get("diamondBreakdown") or [])
         if not dia_breakdown and isinstance(dia_items, list) and dia_items:
             for d in dia_items:
                 d_cts = _num(d.get("carats"))
                 d_rate = _num(d.get("ratePerCarat") or pricing_defaults.get("invoiceMeleeDiamondPerCarat"))
+                d_type = str(d.get("diamondType") or d.get("stoneType") or "").strip()
                 dia_breakdown.append({
                     "shape": d.get("shape") or "Round",
-                    "code": d.get("lotNumber") or d.get("diamondType") or "Round",
+                    "code": d.get("lotNumber") or d_type or "Round",
+                    **({"diamondType": d_type} if d_type else {}),
                     "size": d.get("sieveSize") or "2.00MM",
                     "pieces": int(_num(d.get("pieces")) or (1 if d_cts > 0 else 0)),
                     "carats": d_cts,
@@ -421,6 +424,27 @@ def build_invoice_items_from_order(instance, taxable_total=0.0):
                     # carats x rate to the paisa (older orders saved a rounded amount)
                     "amount": round(d_cts * d_rate, 2) if d_cts > 0 and d_rate > 0 else _num(d.get("amount")),
                 })
+
+        row_stone_types = [
+            str(r.get("diamondType") or r.get("stoneType") or "").strip()
+            for r in (dia_breakdown or dia_items or cad_dia_items or [])
+            if isinstance(r, dict) and str(r.get("diamondType") or r.get("stoneType") or "").strip()
+        ]
+        raw_stone_type = (
+            it.get("stoneType")
+            or (row_stone_types[0] if row_stone_types else "")
+            or specs.get("stonePreference")
+            or ""
+        )
+        raw_stone_l = str(raw_stone_type or "").lower()
+        if "mois" in raw_stone_l or "moz" in raw_stone_l:
+            resolved_stone_type = "Moissanite"
+        elif "natural" in raw_stone_l or "mined" in raw_stone_l:
+            resolved_stone_type = "Natural Diamond"
+        elif "lab" in raw_stone_l or "cvd" in raw_stone_l or "hpht" in raw_stone_l:
+            resolved_stone_type = "Lab-Grown"
+        else:
+            resolved_stone_type = str(raw_stone_type).strip()
 
         dia_pcs = int(_num(it.get("diamondPieces") or factory_data.get("diamondPieces") or sum(_num(d.get("pieces")) for d in dia_breakdown)))
         if dia_pcs == 0 and dia_cts > 0:
@@ -477,6 +501,7 @@ def build_invoice_items_from_order(instance, taxable_total=0.0):
             "ringSize": it.get("ringSize") or specs.get("ringSize") or "Standard",
             "hsnCode": it.get("hsnCode") or hsn_default,
             "goldPurity": purity,
+            **({"stoneType": resolved_stone_type} if resolved_stone_type else {}),
             **({"tunch": ret_touch} if ret_touch > 0 else {}),
             "grossWeightGrams": gross_wt,
             "netWeightGrams": net_wt,
