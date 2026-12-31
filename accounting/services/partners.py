@@ -39,6 +39,28 @@ def _partner_name_map(config=None):
     }
 
 
+def record_partner_cashflow(partner_id, tx_type, amount, tx_date, description, extra=None):
+    """Create a PartnerTransaction when money comes INTO or is WITHDRAWN FROM a partner account."""
+    raw_pid = str(partner_id or "").strip()
+    amt = Decimal(str(amount or 0))
+    if not raw_pid or amt <= 0:
+        return None
+    from orders.utils import _resolve_partner_name
+    pid, pname = _resolve_partner_name(raw_pid)
+    if not pid:
+        return None
+    return PartnerTransaction.objects.create(
+        partner_id=pid,
+        partner_name=pname,
+        tx_type=tx_type,
+        amount=amt,
+        tx_date=str(tx_date or date.today().isoformat())[:10],
+        status="HELD",
+        description=str(description or "")[:300],
+        extra=dict(extra or {}),
+    )
+
+
 @transaction.atomic
 def save_partner_config(config):
     for key, val in config.items():

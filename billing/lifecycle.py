@@ -147,7 +147,7 @@ def is_wallet(mode):
     return str(mode or "").strip().upper() in WALLET_MODES
 
 
-def pay_back(invoice, amount, mode, when, category, reason, reference=""):
+def pay_back(invoice, amount, mode, when, category, reason, reference="", partner_id=""):
     """Give money back to the customer: a cashbook payment, or customer wallet credit."""
     amount = _money(amount)
     if amount <= 0:
@@ -169,14 +169,28 @@ def pay_back(invoice, amount, mode, when, category, reason, reference=""):
             reference=reference or invoice.invoice_number, notes=f"{reason} (bill {invoice.invoice_number})")
         record["mode"] = "Customer Wallet"
     else:
+        from accounting.services.partners import record_partner_cashflow
         from karigar.models import PartyLedgerEntry
 
+        entry_extra = {"invoiceId": str(invoice.pk), "invoiceNumber": invoice.invoice_number, "reference": reference}
+        if str(partner_id or "").strip():
+            entry_extra["partnerId"] = str(partner_id).strip()
         entry = PartyLedgerEntry.objects.create(
             voucher_no=make_code("PAY"), entry_date=when, transaction_type="DEBIT", category=category,
             amount=amount, party_name=invoice.customer_name or "Walk-in Customer", party_type="CUSTOMER",
             payment_mode=mode, description=f"{reason} - bill {invoice.invoice_number}", notes=reference,
-            extra={"invoiceId": str(invoice.pk), "invoiceNumber": invoice.invoice_number, "reference": reference})
+            extra=entry_extra)
         record["ledgerEntryId"] = str(entry.pk)
+        ptx = record_partner_cashflow(
+            partner_id, "POCKET_EXPENSE", amount, when,
+            f"Refund bill {invoice.invoice_number} ({invoice.customer_name or 'Customer'}): {reason}",
+            extra={"invoiceId": str(invoice.pk), "invoiceNumber": invoice.invoice_number,
+                   "ledgerEntryId": str(entry.pk), "paymentMode": mode, "isRefund": True},
+        )
+        if ptx:
+            record["partnerTxId"] = str(ptx.pk)
+            record["partnerId"] = ptx.partner_id
+            record["partnerName"] = ptx.partner_name
     invoice.refunds = list(invoice.refunds or []) + [record]
     invoice.refunded_amount = _money(invoice.refunded_amount) + amount
     return record

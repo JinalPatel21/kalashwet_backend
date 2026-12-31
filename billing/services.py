@@ -95,6 +95,10 @@ def apply_invoice_action(invoice_id, action, payload):
                 return None, "This refund went to the customer wallet; take it back from the wallet in Customers."
             ids = [r.get("ledgerEntryId") for r in excess if r.get("ledgerEntryId")]
             PartyLedgerEntry.objects.filter(pk__in=[int(i) for i in ids if str(i).isdigit()]).update(is_active=False)
+            ptx_ids = [r.get("partnerTxId") for r in excess if r.get("partnerTxId")]
+            if ptx_ids:
+                from accounting.models import PartnerTransaction
+                PartnerTransaction.objects.filter(pk__in=[int(i) for i in ptx_ids if str(i).isdigit()]).update(is_active=False)
             invoice.refunds = [r for r in invoice.refunds or [] if r not in excess]
             invoice.refunded_amount = Decimal(str(max(0.0, float(invoice.refunded_amount or 0) - sum(number(r.get("amount")) for r in excess))))
         else:
@@ -106,7 +110,8 @@ def apply_invoice_action(invoice_id, action, payload):
                 lifecycle.pay_back(
                     invoice, amount, body.get("refundMode") or body.get("paymentMode") or body.get("mode") or "Cash",
                     str(body.get("refundDate") or date.today().isoformat())[:10], "INVOICE_REFUND",
-                    body.get("reason") or body.get("notes") or "Refund of extra amount paid")
+                    body.get("reason") or body.get("notes") or "Refund of extra amount paid",
+                    partner_id=str(body.get("partnerId") or "").strip())
             except ValidationError as exc:  # e.g. wallet chosen for a customer not in CRM
                 detail = exc.detail
                 return None, (str(next(iter(detail.values()))[0]) if isinstance(detail, dict) else str(detail))

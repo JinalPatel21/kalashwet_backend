@@ -300,6 +300,10 @@ def record_scheme_installment(enrollment_pk, payload):
     )
 
     from karigar.models import PartyLedgerEntry
+    raw_pid = str(data.get("partnerId") or "").strip()
+    led_extra = {"schemeEnrollmentId": str(enrollment.pk), "enrollmentNumber": enrollment.enrollment_number}
+    if raw_pid:
+        led_extra["partnerId"] = raw_pid
     PartyLedgerEntry.objects.create(
         voucher_no=receipt_no,
         entry_date=str(paid_date)[:10],
@@ -310,8 +314,15 @@ def record_scheme_installment(enrollment_pk, payload):
         amount=amount,
         payment_mode=payment_mode,
         description=f"Saving scheme {enrollment.enrollment_number} installment #{next_no}",
-        extra={"schemeEnrollmentId": str(enrollment.pk), "enrollmentNumber": enrollment.enrollment_number},
+        extra=led_extra,
     )
+    if raw_pid:
+        from accounting.services.partners import record_partner_cashflow
+        record_partner_cashflow(
+            raw_pid, "PERSONAL_COLLECTION", amount, str(paid_date)[:10],
+            f"Scheme {enrollment.enrollment_number} inst #{next_no} ({enrollment.customer_name})",
+            extra={"schemeEnrollmentId": str(enrollment.pk), "paymentMode": payment_mode},
+        )
 
     enrollment.paid_months = next_no
     enrollment.total_paid_amount += amount
@@ -528,6 +539,10 @@ def create_rate_booking(payload):
         notes=data.get("notes") or "",
     )
     from karigar.models import PartyLedgerEntry
+    raw_pid = str(data.get("partnerId") or "").strip()
+    led_extra = {"rateBookingId": str(booking.pk), "bookingNumber": booking.booking_number}
+    if raw_pid:
+        led_extra["partnerId"] = raw_pid
     PartyLedgerEntry.objects.create(
         voucher_no=booking.booking_number,
         entry_date=str(booking.booking_date)[:10],
@@ -538,8 +553,15 @@ def create_rate_booking(payload):
         amount=advance,
         payment_mode=booking.payment_mode,
         description=f"Rate lock {booking.booking_number} ({booked_grams:.3f}g {booking.purity} @ ₹{rate}/g)",
-        extra={"rateBookingId": str(booking.pk), "bookingNumber": booking.booking_number},
+        extra=led_extra,
     )
+    if raw_pid:
+        from accounting.services.partners import record_partner_cashflow
+        record_partner_cashflow(
+            raw_pid, "PERSONAL_COLLECTION", advance, str(booking.booking_date)[:10],
+            f"Rate lock {booking.booking_number} ({customer_name})",
+            extra={"rateBookingId": str(booking.pk), "paymentMode": booking.payment_mode},
+        )
     return CustomerRateBookingSerializer(booking).data
 
 

@@ -112,6 +112,14 @@ def create_old_gold_voucher(body):
         notes=body.get("notes") or "",
         metal=metal,
     )
+    if voucher.settlement_type == "CASH_PAYOUT" and str(body.get("partnerId") or "").strip() and totals["valuation"] > 0:
+        from accounting.services.partners import record_partner_cashflow
+        record_partner_cashflow(
+            body.get("partnerId"), "POCKET_EXPENSE", Decimal(str(round(totals["valuation"], 2))),
+            voucher.voucher_date,
+            f"Old {'Silver' if is_silver else 'Gold'} payout {voucher.voucher_number} ({voucher.customer_name})",
+            extra={"oldGoldVoucherId": str(voucher.pk), "paymentMode": voucher.payment_mode},
+        )
 
     if voucher.stock_disposition == "ADD_TO_BULLION_VAULT" and totals["fine"] > 0:
         BullionStock.objects.create(

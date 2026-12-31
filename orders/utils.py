@@ -158,6 +158,7 @@ def save_manufacturing_order(data, instance=None):
         instance.save()
         order = instance
     sync_order_advance(order)
+    sync_cad_designer_ledger(order)
     return order
 
 
@@ -291,6 +292,106 @@ def sync_order_advance(order):
             setattr(row, k, v)
         row.save()
     return row
+
+
+def sync_cad_designer_ledger(order):
+    """Create/update one CAD_COMPLETED ledger row on the CAD Designer's khata
+    whenever an order's CAD is marked CAD_READY. Keeps custody weights/carats at 0
+    so metal/diamond balances are never polluted."""
+    from core.metals import metal_of_purity
+    from karigar.models import PartyAccount, PartyLedgerEntry
+
+    wf = order.workflow if isinstance(order.workflow, dict) else {}
+    cad = wf.get("cadData") if isinstance(wf.get("cadData"), dict) else {}
+    is_ready = order.is_active and order.status != "CANCELLED" and str(cad.get("status") or "").upper() == "CAD_READY"
+    existing = list(PartyLedgerEntry.objects.active().filter(order_id=str(order.pk), category="CAD_COMPLETED"))
+
+    if not is_ready:
+        for row in existing:
+            row.is_active = False
+            row.save(update_fields=["is_active", "updated_at"])
+        return
+
+    designer_id = str(cad.get("designerId") or "").strip()
+    designer_name = str(cad.get("designerName") or "").strip()
+    party = None
+    if designer_id.isdigit():
+        party = PartyAccount.objects.active().filter(pk=int(designer_id)).first()
+    if party is None and designer_name:
+        party = PartyAccount.objects.active().filter(name__iexact=designer_name).first()
+    if party is not None:
+        designer_name = party.name
+    if not designer_name:
+        designer_name = "CAD Designer"
+
+    meta = order.metadata if isinstance(order.metadata, dict) else {}
+    specs = meta.get("specs") if isinstance(meta.get("specs"), dict) else {}
+    category_lbl = str(specs.get("category") or meta.get("category") or "").strip()
+    design_no = str(order.design_number or "").strip()
+    gross = _num(cad.get("cadGrossWeight"))
+    net = _num(cad.get("cadNetWeight"))
+    dia_pcs = int(_num(cad.get("totalDiamondPieces")))
+    dia_cts = round(_num(cad.get("totalDiamondCarats")), 3)
+    entry_date = str(cad.get("completedAt") or order.order_date or date.today().isoformat())[:10]
+    cad_image = str(cad.get("cadImage") or "").strip()
+    ref_image = str(cad.get("referenceImage") or meta.get("referenceImage") or "").strip()
+    main_image = cad_image or ref_image or str(meta.get("image") or "").strip()
+
+    parts = [f"CAD completed for {design_no or order.order_number}" + (f" ({order.order_number})" if design_no else "")]
+    if category_lbl:
+        parts.append(category_lbl)
+    if order.purity:
+        parts.append(order.purity)
+    if gross > 0 or net > 0:
+        parts.append(f"Gross {gross:.3f}g / Net {net:.3f}g")
+    if dia_pcs > 0 or dia_cts > 0:
+        parts.append(f"{dia_pcs} pcs ({dia_cts:.3f} ct)")
+    desc = " · ".join(parts)[:300]
+
+    voucher_no = f"CAD-{order.order_number}"[:60]
+    row_extra = {
+        "orderNumber": order.order_number,
+        "cadGrossWeight": gross,
+        "cadNetWeight": net,
+        "cadDiamondPieces": dia_pcs,
+        "cadDiamondCarats": dia_cts,
+        "categoryLabel": category_lbl,
+        "cadImage": cad_image,
+        "referenceImage": ref_image,
+        "image": main_image,
+    }
+    defaults = {
+        "party_id": party.pk if party else None,
+        "party_name": designer_name,
+        "party_type": (party.party_type if party else "STAFF"),
+        "entry_date": entry_date,
+        "category": "CAD_COMPLETED",
+        "transaction_type": "CREDIT",
+        "amount": Decimal("0.00"),
+        "gold_weight_grams": Decimal("0.000"),
+        "net_weight_grams": Decimal(str(round(net, 3))),
+        "diamond_carats": Decimal("0.000"),
+        "diamond_pieces": 0,
+        "gold_purity": order.purity or "",
+        "metal": metal_of_purity(order.purity or "18K"),
+        "order_id": str(order.pk),
+        "design_number": design_no,
+        "description": desc,
+        "notes": str(cad.get("notes") or "")[:300],
+        "extra": row_extra,
+        "is_active": True,
+    }
+    if existing:
+        row = existing[0]
+        for k, v in defaults.items():
+            setattr(row, k, v)
+        row.voucher_no = voucher_no
+        row.save()
+        for dup in existing[1:]:
+            dup.is_active = False
+            dup.save(update_fields=["is_active", "updated_at"])
+        return row
+    return PartyLedgerEntry.objects.create(voucher_no=voucher_no, **defaults)
 
 
 @transaction.atomic

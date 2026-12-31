@@ -58,11 +58,15 @@ def record_loan_emi(loan_id, payload):
 
     note = (f"EMI #{loan.emis_paid_count} of {loan.tenure_months}: interest {interest}, principal {principal}. "
             f"Remaining principal: {loan.outstanding_principal}")
+    raw_pid = str(payload.get("partnerId") or "").strip()
+    pay_mode = payload.get("paymentMode") or "Auto-Debit / Bank"
+    exp_extra = {"partnerId": raw_pid, "paidByPartner": raw_pid} if raw_pid else {}
     common = {
-        "payment_mode": payload.get("paymentMode") or "Auto-Debit / Bank",
+        "payment_mode": pay_mode,
         "paid_to": loan.bank_or_lender,
         "expense_date": date.today(),
         "notes": note,
+        "extra": exp_extra,
     }
     if interest > 0:
         Expense.objects.create(title=f"EMI interest - {loan.bank_or_lender}", category=LOAN_INTEREST_CATEGORY,
@@ -70,4 +74,11 @@ def record_loan_emi(loan_id, payload):
     if principal > 0:
         Expense.objects.create(title=f"EMI principal - {loan.bank_or_lender}", category=LOAN_PRINCIPAL_CATEGORY,
                                amount=principal, **common)
+    if raw_pid:
+        from accounting.services.partners import record_partner_cashflow
+        record_partner_cashflow(
+            raw_pid, "POCKET_EXPENSE", Decimal(str(amount)), date.today().isoformat(),
+            f"Loan EMI #{loan.emis_paid_count} - {loan.bank_or_lender}",
+            extra={"loanId": str(loan.pk), "paymentMode": pay_mode},
+        )
     return BusinessLoanSerializer(loan).data
